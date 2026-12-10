@@ -8,6 +8,7 @@
 
 [![Build](https://img.shields.io/github/actions/workflow/status/xpbeats00-sudo/XPM-8/build.yml?branch=main&style=for-the-badge&label=build&labelColor=121214&color=c3141c)](https://github.com/xpbeats00-sudo/XPM-8/actions)
 [![Release](https://img.shields.io/github/v/release/xpbeats00-sudo/XPM-8?include_prereleases&style=for-the-badge&labelColor=121214&color=c3141c)](https://github.com/xpbeats00-sudo/XPM-8/releases)
+[![Downloads](https://img.shields.io/github/downloads/xpbeats00-sudo/XPM-8/total?style=for-the-badge&label=downloads&labelColor=121214&color=c3141c)](https://github.com/xpbeats00-sudo/XPM-8/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20L4D2%20dedicated-c3141c?style=for-the-badge&labelColor=121214)](#-quick-start)
 [![License](https://img.shields.io/badge/license-GPL--3.0-c3141c?style=for-the-badge&labelColor=121214)](LICENSE)
 [![Discord](https://img.shields.io/badge/discord-join-c3141c?style=for-the-badge&logo=discord&logoColor=e9e4dc&labelColor=121214)](https://discord.gg/pnkCAGHFgH)
@@ -71,9 +72,21 @@ This is a work in progress. Everything below is measured on a real server, not p
 
 <img src="assets/svg/divider.svg" width="100%">
 
+## ⬇ Download
+
+**[Download the latest release](https://github.com/xpbeats00-sudo/XPM-8/releases/latest)** - no build tools needed.
+
+| File | For |
+|---|---|
+| `Left255Dead-vX.Y.Z-windows.zip` | Everything: installer, prebuilt patch plugin, XPM Dashboard, plugins and docs. Unzip, then double-click `installer\\Install-Left255Dead.bat`. |
+| `left255dead-plugin-vX.Y.Z.zip` | Just the patch plugin, for servers that already run Metamod, SourceMod and L4DToolZ. Unzip into `left4dead2\\` |
+| `XPM-Dashboard-vX.Y.Z.exe` | The dashboard on its own. |
+
+![Total downloads](https://img.shields.io/github/downloads/xpbeats00-sudo/XPM-8/total?style=flat-square&label=total%20downloads&color=c3141c) ![Latest release downloads](https://img.shields.io/github/downloads/xpbeats00-sudo/XPM-8/latest/total?style=flat-square&label=latest%20release&color=c3141c)
+
 ## 🚀 Quick start
 
-**You need:** Windows 10/11, about 15 GB free, and Git. Building from source also needs
+**Building from source** needs Windows 10/11, about 15 GB free, Git,
 [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (C++ workload) and
 [Rust](https://rustup.rs).
 
