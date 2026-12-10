@@ -197,8 +197,13 @@ public Action OnPlayerRunCmd(int iClient, int &iButtons, int &iImpulse, float fV
 
 
 	// For Smoker Bind 1, prevent bots from attacking the smoke cloud smoker
+	// GetClientAimTarget is a ray trace. Only do it when its result can matter: the bot is already blocked,
+	// or a Smoker smoke cloud is active (the block only applies to a target in a cloud). Every other case
+	// returned Plugin_Continue anyway. With 64 survivor bots firing every tick, the unconditional trace was
+	// ~11% of all server time.
 	if (IsFakeClient(iClient) &&
-		iButtons & IN_ATTACK)
+		iButtons & IN_ATTACK &&
+		(g_bBlockBotFromShooting[iClient] || g_iSmokerSmokeCloudPlayer >= 1 || g_iSmokerInSmokeCloudLimbo >= 1))
 	{
 		// Get the client the bot is aiming at
 			int iTarget = GetClientAimTarget(iClient, true);

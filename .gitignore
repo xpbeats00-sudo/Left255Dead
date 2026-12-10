@@ -40,3 +40,6 @@ downloads/
 # --- OS ---
 Thumbs.db
 .DS_Store
+
+# local research notes (reference private files)
+docs/engine-research/

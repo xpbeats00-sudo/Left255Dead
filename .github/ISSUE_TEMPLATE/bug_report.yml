@@ -1,0 +1,23 @@
+name: Bug / crash report
+description: The server crashed, a patch was refused, or something doesn't work
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: Setup
+      description: Slots, bots per team, game mode, map, tick rate, CPU model
+      placeholder: "132 slots, 64v64, survival c2m1_highway, -xpm_tickrate 60, i7-14650HX"
+  - type: textarea
+    id: console
+    attributes:
+      label: Server console / crash output
+      description: The last ~50 console lines, any "[XPM64] REFUSED" lines, or the crash dump. Remove IP addresses and passwords.
+      render: text

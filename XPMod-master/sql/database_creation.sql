@@ -477,7 +477,8 @@ BEGIN
   UNTIL done END REPEAT;
   
   CLOSE curs;
-END
+END;;
+DELIMITER ;
 
 -- Event to give players prestige points and reset XP every month
 CREATE EVENT monthly_prestige_reset_xp
