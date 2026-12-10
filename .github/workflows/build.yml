@@ -1,0 +1,41 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  patcher:
+    name: Patch plugin (left255dead.dll)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+      - name: Build
+        shell: pwsh
+        run: ./patcher/build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: left255dead
+          path: |
+            patcher/Release/left255dead.dll
+            patcher/left255dead.vdf
+
+  dashboard:
+    name: XPM Dashboard
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: dashboard/app
+      - name: Build
+        working-directory: dashboard/app
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xpm-dashboard
+          path: dashboard/app/target/release/xpm-dashboard.exe

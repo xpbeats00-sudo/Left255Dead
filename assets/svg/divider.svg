@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="44" viewBox="0 0 1200 44" role="img" aria-label="divider">
+  <defs>
+    <linearGradient id="line" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#c3141c" stop-opacity="0"/>
+      <stop offset="0.15" stop-color="#c3141c"/>
+      <stop offset="0.85" stop-color="#c3141c"/>
+      <stop offset="1" stop-color="#c3141c" stop-opacity="0"/>
+    </linearGradient>
+    <style>
+      .drip { animation: drip 3.6s cubic-bezier(.55,0,.85,.4) infinite; transform-box: fill-box; transform-origin: top; }
+      .d2 { animation-delay: -1.2s; } .d3 { animation-delay: -2.4s; } .d4 { animation-delay: -0.6s; } .d5 { animation-delay: -3s; }
+      @keyframes drip {
+        0% { transform: translateY(0) scaleY(.2); opacity: 0; }
+        10% { opacity: 1; }
+        60% { transform: translateY(0) scaleY(1); opacity: 1; }
+        100% { transform: translateY(26px) scaleY(1); opacity: 0; }
+      }
+      .pulse { animation: pulse 3.6s ease-in-out infinite; }
+      @keyframes pulse { 0%, 100% { opacity: .75; } 50% { opacity: 1; } }
+    </style>
+  </defs>
+  <rect class="pulse" x="0" y="8" width="1200" height="3" rx="1.5" fill="url(#line)"/>
+  <g fill="#c3141c">
+    <path class="drip" d="M232 10 q4 6 4 11 a4 4 0 0 1 -8 0 q0 -5 4 -11z"/>
+    <path class="drip d2" d="M478 10 q3 5 3 9 a3 3 0 0 1 -6 0 q0 -4 3 -9z"/>
+    <path class="drip d3" d="M701 10 q4 6 4 11 a4 4 0 0 1 -8 0 q0 -5 4 -11z"/>
+    <path class="drip d4" d="M893 10 q3 5 3 9 a3 3 0 0 1 -6 0 q0 -4 3 -9z"/>
+    <path class="drip d5" d="M1012 10 q4 6 4 11 a4 4 0 0 1 -8 0 q0 -5 4 -11z"/>
+  </g>
+</svg>

@@ -657,6 +657,12 @@ public Action ADTimer(Handle timer) {
     static bool takeover;
     takeover = !g_IsVs || (g_IsVs && !g_ADFreeze);
 
+    // XPM64: add at most 4 survivors per ADTimer tick. Each new bot spawns several times and every
+    // replaced loadout keeps its edict until the end of the frame, so filling 64 survivors in one
+    // frame ran out of all 2048 edicts (ED_Alloc: no free edicts).
+    int addedThisTick = 0;
+    bool teamFull = true;
+
     for (int i = 1; i <= MaxClients; i++) {
         if (g_ADFreeze) {
             g_ADInterval = 0;
@@ -670,17 +676,24 @@ public Action ADTimer(Handle timer) {
                     // cause of a "Script execution timed out" crash blaming
                     // this exact loop. Bail out instead of spinning forever.
                     while (CountTeamMates(2) < g_MinPlayers) {
+                        if (addedThisTick >= 4) {
+                            teamFull = false;   // continue on the next tick
+                            break;
+                        }
+
                         if (!AddSurvivor()) {
                             break;
                         }
+
+                        addedThisTick++;
                     }
 
-                    if (g_IsVs) {
+                    if (g_IsVs && teamFull) {
                         g_bVsToppedUpThisRound = true;
                     }
                 }
 
-                if (AllClientsLoadedIn() && StartAD(5.0)) {
+                if (teamFull && AllClientsLoadedIn() && StartAD(5.0)) {
                     RmBots(g_MinPlayers * -1, 2);
                     //SetConVarInt(g_cvMaxSurvivors, MaxClients);
                     g_AssistedSpawning = false;

@@ -1,0 +1,18 @@
+name: Test results
+description: Share a benchmark run - every CPU helps
+labels: [test-results]
+body:
+  - type: input
+    id: hw
+    attributes:
+      label: CPU / RAM
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: STATUS lines
+      description: Paste a few "[XPM64] STATUS ..." lines taken with all bots in.
+      render: text
+    validations:
+      required: true

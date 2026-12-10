@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="250" viewBox="0 0 1200 250" role="img" aria-label="Left 255 Dead progress: measured numbers">
+  <defs>
+    <linearGradient id="bar" gradientUnits="userSpaceOnUse" x1="300" y1="0" x2="1060" y2="0">
+      <stop offset="0" stop-color="#8e0f14"/><stop offset=".35" stop-color="#e5484d"/><stop offset=".6" stop-color="#f59e2a"/><stop offset=".8" stop-color="#f5d33a"/><stop offset="1" stop-color="#36d26a"/>
+    </linearGradient>
+    <style>
+      .lbl { font: 600 17px 'Segoe UI', Arial, sans-serif; fill: #e9e4dc; }
+      .val { font: 800 17px 'Segoe UI', Arial, sans-serif; fill: #ff6b6f; }
+      .note { font: 400 13px 'Segoe UI', Arial, sans-serif; fill: #8e8a85; }
+      .head { font: 900 22px Impact, 'Arial Black', sans-serif; fill: #e9e4dc; letter-spacing: 3px; }
+      /* bars breathe slightly - an 8 s loop that starts and ends at the same size, so it never jumps */
+      .fill { animation: grow 8s ease-in-out infinite; transform-origin: left; transform-box: fill-box; }
+      @keyframes grow { 0% { transform: scaleX(.96); } 50% { transform: scaleX(1); } 100% { transform: scaleX(.96); } }
+    </style>
+  </defs>
+  <rect width="1200" height="250" rx="14" fill="#121214"/>
+  <rect x="1" y="1" width="1198" height="248" rx="13" fill="none" stroke="#2a2a2e" stroke-width="2"/>
+  <text class="head" x="40" y="44">MEASURED, NOT PROMISED</text>
+  <text class="note" x="40" y="66">Windows test server, i7-14650HX, all bots fighting continuously (survival)</text>
+
+  <g transform="translate(0,98)">
+    <text class="lbl" x="40" y="5">Player slots patched</text>
+    <rect x="300" y="-10" width="760" height="18" rx="9" fill="#1e1e22"/>
+    <rect class="fill" x="300" y="-10" width="760" height="18" rx="9" fill="url(#bar)"/>
+    <text class="val" x="1080" y="5">255 / 255</text>
+  </g>
+  <g transform="translate(0,140)">
+    <text class="lbl" x="40" y="5">Real bots, stable (64 v 64)</text>
+    <rect x="300" y="-10" width="760" height="18" rx="9" fill="#1e1e22"/>
+    <rect class="fill" x="300" y="-10" width="381" height="18" rx="9" fill="url(#bar)"/>
+    <text class="val" x="1080" y="5">128 / 255</text>
+  </g>
+  <g transform="translate(0,182)">
+    <text class="lbl" x="40" y="5">60-tick speed at 64 v 64</text>
+    <rect x="300" y="-10" width="760" height="18" rx="9" fill="#1e1e22"/>
+    <rect class="fill" x="300" y="-10" width="631" height="18" rx="9" fill="url(#bar)"/>
+    <text class="val" x="1080" y="5">~50 / 60</text>
+  </g>
+  <text class="note" x="40" y="228">Gains so far: CPU pinned to performance cores +22 % · XPMod bot aim trace fix +21 % · plugins now about 1 % of server time</text>
+</svg>
