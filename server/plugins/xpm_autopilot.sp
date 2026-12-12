@@ -20,19 +20,33 @@ public Plugin myinfo = {
 #define TEAM_SURVIVOR 2
 #define NAV_SPAWN_RESCUE_VEHICLE 0x8000
 
-ConVar g_cvSurvDelay, g_cvEnable, g_cvLeaders, g_cvAhead, g_cvStall, g_cvNudge, g_cvHumansDisable, g_cvDebug;
+ConVar g_cvStuckSI, g_cvSurvDelay, g_cvEnable, g_cvLeaders, g_cvAhead, g_cvStall, g_cvNudge, g_cvHumansDisable, g_cvDebug;
 ArrayList g_route;          // waypoints: float[4] {x, y, z, flow}
 float g_endPos[3]; bool g_haveEnd;
 float g_bestFlow, g_lastProgress;
 bool g_roundLive, g_doorClosed, g_survival, g_survStarted;
 float g_mapStart, g_lastSurvTry;
 bool g_commanded[MAXPLAYERS + 1];   // bots we currently hold under a MOVE command
+float g_siAnchor[MAXPLAYERS + 1][3];  // stuck special infected watchdog
+float g_siAnchorTime[MAXPLAYERS + 1];
+int g_siRemoved;
 
 // CommandABot runs a VScript string per call (RunScriptCode) and always returns 0, so only
 // send it when something changes: MOVE marks the bot as commanded, RESET only for commanded bots.
 void MoveBot(int c, const float pos[3]) { float p[3]; p = pos; L4D2_CommandABot(c, 0, BOT_CMD_MOVE, p); g_commanded[c] = true; }
 void ReleaseBot(int c) { if (!g_commanded[c]) return; L4D2_CommandABot(c, 0, BOT_CMD_RESET); g_commanded[c] = false; }
-public void OnClientDisconnect(int c) { g_commanded[c] = false; }
+public void OnClientDisconnect(int c) {
+    g_commanded[c] = false;
+    // Edict leak fix: with an over-full infected team the game creates extra infected bots that briefly join the
+    // survivor team, get a survivor loadout and are kicked ("infected team is full"). Their medkit and pills drop
+    // and stay on the map (measured +89 of each per 10 minutes at 64v64, ~17 edicts/min). Delete the items a
+    // survivor BOT carries when it leaves; humans still drop theirs.
+    if (!IsClientInGame(c) || !IsFakeClient(c) || GetClientTeam(c) != TEAM_SURVIVOR) return;
+    for (int slot = 0; slot <= 4; slot++) {
+        int w = GetPlayerWeaponSlot(c, slot);
+        if (w > MaxClients && IsValidEntity(w)) { RemovePlayerItem(c, w); RemoveEntity(w); }
+    }
+}
 
 public void OnPluginStart() {
     g_cvEnable = CreateConVar("xpm_autopilot", "1", "Enable the all-bot autopilot");
@@ -50,6 +64,65 @@ public void OnPluginStart() {
     g_cvSurvDelay = CreateConVar("xpm_autopilot_survival_delay", "25.0", "Survival: seconds after round start before the bots start the round (0 = never)");
     RegServerCmd("xpm_autopilot_status", Cmd_Status);
     CreateTimer(1.0, Timer_Tick, _, TIMER_REPEAT);
+    g_cvStuckSI = CreateConVar("xpm_autopilot_stuck_si", "20.0", "Remove a special infected bot that has not moved 64 units for this many seconds and is not holding a survivor (0 = never). The Director spawns a replacement.");
+    CreateTimer(2.0, Timer_StuckSI, _, TIMER_REPEAT);
+}
+
+// ---- Stuck special infected ---------------------------------------------------------------------------
+// The game only relocates special infected that are far from the survivors (z_discard_range / z_discard_min_range).
+// Infected stuck close to the survivors but unable to reach them are never culled. With 4 survivors that is
+// rare; with 64 per side they pile up, every survivor keeps evaluating them as threats, and the server slows
+// down (measured: 3.9x more visibility checks per tick, Director update 12x). Same outcome as the game's own cull:
+// the bot is removed and the Director spawns a replacement where it can reach the survivors.
+
+bool IsHoldingSurvivor(int c) {
+    static const char props[][] = { "m_tongueVictim", "m_pounceVictim", "m_jockeyVictim", "m_pummelVictim", "m_carryVictim" };
+    for (int i = 0; i < sizeof(props); i++) {
+        if (HasEntProp(c, Prop_Send, props[i]) && GetEntPropEnt(c, Prop_Send, props[i]) > 0) return true;
+    }
+    return false;
+}
+
+bool TraceSkipSurvivors(int ent, int mask) {
+    return !(ent >= 1 && ent <= MaxClients && IsClientInGame(ent) && GetClientTeam(ent) == TEAM_SURVIVOR);
+}
+
+Action Timer_StuckSI(Handle t) {
+    float limit = g_cvStuckSI.FloatValue;
+    float now = GetGameTime();
+    for (int c = 1; c <= MaxClients; c++) {
+        if (!IsClientInGame(c) || GetClientTeam(c) != 3 || !IsPlayerAlive(c) || !IsFakeClient(c) ||
+            GetEntProp(c, Prop_Send, "m_zombieClass") == 8 || GetEntProp(c, Prop_Send, "m_isGhost") != 0) {
+            g_siAnchorTime[c] = 0.0;
+            continue;
+        }
+        float pos[3]; GetClientAbsOrigin(c, pos);
+        if (g_siAnchorTime[c] == 0.0 || GetVectorDistance(pos, g_siAnchor[c]) > 64.0 || IsHoldingSurvivor(c)) {
+            g_siAnchor[c] = pos; g_siAnchorTime[c] = now;
+            continue;
+        }
+        if (limit > 0.0 && now - g_siAnchorTime[c] > limit) {
+            g_siRemoved++;
+            // diagnostics: nearest living survivor, and whether a shot from its eyes reaches the infected's chest
+            int best = 0; float bd = 1.0e9;
+            for (int s = 1; s <= MaxClients; s++) {
+                if (!IsClientInGame(s) || GetClientTeam(s) != TEAM_SURVIVOR || !IsPlayerAlive(s)) continue;
+                float sp[3]; GetClientAbsOrigin(s, sp); float d = GetVectorDistance(sp, pos);
+                if (d < bd) { bd = d; best = s; }
+            }
+            int hit = -1; float frac = -1.0;
+            if (best) {
+                float eye[3], tgt[3]; GetClientEyePosition(best, eye); tgt = pos; tgt[2] += 40.0;
+                Handle tr = TR_TraceRayFilterEx(eye, tgt, MASK_SHOT, RayType_EndPoint, TraceSkipSurvivors);
+                hit = TR_GetEntityIndex(tr); frac = TR_GetFraction(tr); delete tr;
+            }
+            Dbg("stuck special infected %N removed after %.0f s at %.0f %.0f %.0f (total %d) nearest survivor %.0f u, shot trace frac %.2f hit %d%s, health %d",
+                c, now - g_siAnchorTime[c], pos[0], pos[1], pos[2], g_siRemoved, bd, frac, hit, hit == c ? " (self)" : "", GetClientHealth(c));
+            g_siAnchorTime[c] = 0.0;
+            ForcePlayerSuicide(c);
+        }
+    }
+    return Plugin_Continue;
 }
 
 public void OnMapStart() { g_route.Clear(); g_haveEnd = false; g_roundLive = false; g_survStarted = false; g_mapStart = GetGameTime(); CreateTimer(5.0, Timer_SurvivalWatch, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE); }

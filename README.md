@@ -6,9 +6,9 @@
 
 **An open source project to get Left 4 Dead 2 to 255 players in one server, at a minimum of 60 fps.**
 
-[![Build](https://img.shields.io/github/actions/workflow/status/xpbeats00-sudo/XPM-8/build.yml?branch=main&style=for-the-badge&label=build&labelColor=121214&color=c3141c)](https://github.com/xpbeats00-sudo/XPM-8/actions)
-[![Release](https://img.shields.io/github/v/release/xpbeats00-sudo/XPM-8?include_prereleases&style=for-the-badge&labelColor=121214&color=c3141c)](https://github.com/xpbeats00-sudo/XPM-8/releases)
-[![Downloads](https://img.shields.io/github/downloads/xpbeats00-sudo/XPM-8/total?style=for-the-badge&label=downloads&labelColor=121214&color=c3141c)](https://github.com/xpbeats00-sudo/XPM-8/releases)
+[![Build](https://img.shields.io/github/actions/workflow/status/xpbeats00-sudo/Left255Dead/build.yml?branch=main&style=for-the-badge&label=build&labelColor=121214&color=c3141c)](https://github.com/xpbeats00-sudo/Left255Dead/actions)
+[![Release](https://img.shields.io/github/v/release/xpbeats00-sudo/Left255Dead?include_prereleases&style=for-the-badge&labelColor=121214&color=c3141c)](https://github.com/xpbeats00-sudo/Left255Dead/releases)
+[![Downloads](https://img.shields.io/github/downloads/xpbeats00-sudo/Left255Dead/total?style=for-the-badge&label=downloads&labelColor=121214&color=c3141c)](https://github.com/xpbeats00-sudo/Left255Dead/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20L4D2%20dedicated-c3141c?style=for-the-badge&labelColor=121214)](#-quick-start)
 [![License](https://img.shields.io/badge/license-GPL--3.0-c3141c?style=for-the-badge&labelColor=121214)](LICENSE)
 [![Discord](https://img.shields.io/badge/discord-join-c3141c?style=for-the-badge&logo=discord&logoColor=e9e4dc&labelColor=121214)](https://discord.gg/pnkCAGHFgH)
@@ -32,8 +32,8 @@ This is a work in progress. Everything below is measured on a real server, not p
 | | Today |
 |---|---|
 | Player slots patched | **255** (engine, game and SourceMod limits) |
-| Stable real-bot load | **64 v 64 survival** (128 bots), 15-minute runs, no crashes |
-| 60 fps at 64 v 64 | **~50 of 60** ticks per second - the current focus |
+| Stable real-bot load | **64 v 64 survival** (128 bots), 30-minute runs, no crashes |
+| 60 fps at 64 v 64 | **57-59 of 60** ticks per second while the fight keeps going, **48-52** when special infected get stuck against the crowd - the current focus |
 | 255 players at 60 fps | Not yet - see the [roadmap](#-roadmap) |
 
 <img src="assets/svg/divider.svg" width="100%">
@@ -74,7 +74,7 @@ This is a work in progress. Everything below is measured on a real server, not p
 
 ## ⬇ Download
 
-**[Download the latest release](https://github.com/xpbeats00-sudo/XPM-8/releases/latest)** - no build tools needed.
+**[Download the latest release](https://github.com/xpbeats00-sudo/Left255Dead/releases/latest)** - no build tools needed.
 
 | File | For |
 |---|---|
@@ -82,7 +82,7 @@ This is a work in progress. Everything below is measured on a real server, not p
 | `left255dead-plugin-vX.Y.Z.zip` | Just the patch plugin, for servers that already run Metamod, SourceMod and L4DToolZ. Unzip into `left4dead2\\` |
 | `XPM-Dashboard-vX.Y.Z.exe` | The dashboard on its own. |
 
-![Total downloads](https://img.shields.io/github/downloads/xpbeats00-sudo/XPM-8/total?style=flat-square&label=total%20downloads&color=c3141c) ![Latest release downloads](https://img.shields.io/github/downloads/xpbeats00-sudo/XPM-8/latest/total?style=flat-square&label=latest%20release&color=c3141c)
+![Total downloads](https://img.shields.io/github/downloads/xpbeats00-sudo/Left255Dead/total?style=flat-square&label=total%20downloads&color=c3141c) ![Latest release downloads](https://img.shields.io/github/downloads/xpbeats00-sudo/Left255Dead/latest/total?style=flat-square&label=latest%20release&color=c3141c)
 
 ## 🚀 Quick start
 
@@ -91,7 +91,7 @@ This is a work in progress. Everything below is measured on a real server, not p
 [Rust](https://rustup.rs).
 
 ```powershell
-git clone https://github.com/xpbeats00-sudo/XPM-8 Left255Dead
+git clone https://github.com/xpbeats00-sudo/Left255Dead
 cd Left255Dead
 .\installer\Install-Left255Dead.bat
 ```
@@ -121,9 +121,9 @@ Details and what each phase involves: [docs/ROADMAP.md](docs/ROADMAP.md).
 ## 🧟 Community
 
 - **Discord:** [discord.gg/pnkCAGHFgH](https://discord.gg/pnkCAGHFgH) - server invite code `pnkCAGHFgH`
-- **Discussions:** [GitHub Discussions](https://github.com/xpbeats00-sudo/XPM-8/discussions) for ideas, test results and help
+- **Discussions:** [GitHub Discussions](https://github.com/xpbeats00-sudo/Left255Dead/discussions) for ideas, test results and help
 - **Contributing:** read [CONTRIBUTING.md](CONTRIBUTING.md) - profiling data, crash dumps and test runs are as valuable as code
-- **Bugs:** [open an issue](https://github.com/xpbeats00-sudo/XPM-8/issues/new/choose)
+- **Bugs:** [open an issue](https://github.com/xpbeats00-sudo/Left255Dead/issues/new/choose)
 
 ## 📜 Credits & license
 

@@ -33,8 +33,8 @@
   <g transform="translate(0,182)">
     <text class="lbl" x="40" y="5">60-tick speed at 64 v 64</text>
     <rect x="300" y="-10" width="760" height="18" rx="9" fill="#1e1e22"/>
-    <rect class="fill" x="300" y="-10" width="631" height="18" rx="9" fill="url(#bar)"/>
-    <text class="val" x="1080" y="5">~50 / 60</text>
+    <rect class="fill" x="300" y="-10" width="697" height="18" rx="9" fill="url(#bar)"/>
+    <text class="val" x="1080" y="5">50–59 / 60</text>
   </g>
-  <text class="note" x="40" y="228">Gains so far: CPU pinned to performance cores +22 % · XPMod bot aim trace fix +21 % · plugins now about 1 % of server time</text>
+  <text class="note" x="40" y="228">Gains so far: CPU pinned to performance cores +22 % · XPMod bot aim trace fix +21 % · 16× line-of-sight cache +10–15 %</text>
 </svg>

@@ -6,7 +6,7 @@ You don't need to own anything extra: the dedicated server is free through Steam
 ## 1. Get the repository
 
 ```powershell
-git clone https://github.com/xpbeats00-sudo/XPM-8 Left255Dead
+git clone https://github.com/xpbeats00-sudo/Left255Dead
 cd Left255Dead
 ```
 

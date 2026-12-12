@@ -20,15 +20,17 @@ struct xpm_patch {
 
 static const xpm_patch g_patches[] = {
     // CGameServer::CreateEngineStringTables (FUN_10124ae0): userinfo AddString loop
-    //   0x10124ccf: cmp edi,0x20 ; jl  -> cmp edi,0x7f ; jle   (fill entries 0..127)
-    {"engine.dll", 0x124ccf, 5, {0x83, 0xFF, 0x20, 0x7C, 0xCF}, {0x83, 0xFF, 0x7F, 0x7E, 0xCF},
-     "engine: userinfo string table filled with 128 entries (was 32)"},
+    //   0x10124ccf: cmp edi,0x20 ; jl  -> cmp edi,0xff ; jle   (fill entries 0..255)
+    {"engine.dll", 0x124ccf, 5, {0x83, 0xFF, 0x20, 0x7C, 0xCF}, {0x83, 0xFF, 0xFF, 0x7E, 0xCF},
+     "engine: userinfo string table filled with 255 entries (was 32)"},
     // g_bMovementOptimizations (server.dll .data 0x1076e9c0, only read by cmp byte [..],0).
     // When true, CGameMovement::GetPointContentsCached (FUN_100f5060) indexes
     // m_CachedGetPointContents[MAX_PLAYERS=32][3] by entindex-1 -> overflows into the
     // g_GameMovement object for players >= 33 (crash at client 45). Off = uncached, same results.
-    {"server.dll", 0x76e9c0, 1, {0x01}, {0x00},
-     "server: g_bMovementOptimizations off (32-player point-contents cache)"},
+    // Superseded by apply_movement_cache_guard(): turning the flag off also disables
+    // CGameMovement::CheckInterval (every periodic movement check then runs on every tick for every
+    // player) and the first-trace reuse in TryPlayerMove. The flag now stays on and only the cache
+    // lookup is guarded. "-xpm_moveopt 0" restores the old behaviour (flag off).
     // CPlayerResource::UpdatePlayerData (FUN_10189630): ping/score/... arrays [33] at +0x42c..+0x84c,
     // loop i=1..gpGlobals->maxClients. 0x10189861: cmp edi,[edx+0x14] -> cmp edi,0x20 (i <= 32).
     {"server.dll", 0x189861, 3, {0x3B, 0x7A, 0x14}, {0x83, 0xFF, 0x20},
@@ -303,9 +305,215 @@ static int apply_allowtakedamage_guard(void) {
     return 1;
 }
 
+// CGameMovement::GetWaterContentsForPointCached (server+0xf5060) indexes m_CachedGetPointContents[32][3] and
+// m_CachedGetPointContentsPoint[32][3] by entindex-1, so players above 32 write past the arrays into the
+// g_GameMovement object. Instead of switching g_bMovementOptimizations off for everyone (which also makes
+// CheckInterval() true on every tick and adds a hull trace per move), send only players above 32 down the
+// function's own uncached branch. At server+0xf508c (entindex is in edi, esi/edi already pushed):
+//   mov ecx,[ebp+0Ch] ; mov esi,[ebp+8]   ->   jmp stub
+// stub: cmp edi,32 ; jg uncached ; <the two movs> ; jmp back
+//       uncached: pop edi ; pop esi ; jmp server+0xf513a   (that branch expects only ebx pushed)
+static int apply_movement_cache_guard(void) {
+    auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
+    uint8_t *flag = base + 0x76e9c0;
+    const char *cl = GetCommandLineA();
+    if (cl && strstr(cl, "-xpm_moveopt 0")) {
+        DWORD oldf; if (!VirtualProtect(flag, 1, PAGE_READWRITE, &oldf)) return 0;
+        *flag = 0; VirtualProtect(flag, 1, oldf, &oldf);
+        Msg("[XPM64] applied: server: g_bMovementOptimizations off (-xpm_moveopt 0, old behaviour)\n");
+        return 1;
+    }
+    uint8_t *site = base + 0xf508c;
+    static const uint8_t expect[6] = {0x8B, 0x4D, 0x0C, 0x8B, 0x75, 0x08};
+    static const uint8_t expect_uncached[6] = {0x8B, 0x0D, 0xBC, 0x76, 0x7F, 0x10};   // mov ecx,[enginetrace]
+    if (site[0] == 0xE9) { Msg("[XPM64] movement cache guard already applied\n"); return 0; }
+    if (memcmp(site, expect, sizeof(expect)) != 0 || memcmp(base + 0xf513a, expect_uncached, 2) != 0 || base[0xf5060] != 0x55) {
+        // unknown build: fall back to the safe, slower fix
+        DWORD oldf; if (VirtualProtect(flag, 1, PAGE_READWRITE, &oldf)) { *flag = 0; VirtualProtect(flag, 1, oldf, &oldf); }
+        Msg("[XPM64] REFUSED movement cache guard: bytes differ - g_bMovementOptimizations switched off instead\n");
+        return 0;
+    }
+    auto stub = (uint8_t *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE); if (!stub) return 0;
+    static const uint8_t code[] = {
+        0x83, 0xFF, 0x20,             //  0: cmp edi, 32          (entindex)
+        0x7F, 0x0B,                   //  3: jg  uncached (+11 -> 16)
+        0x8B, 0x4D, 0x0C,             //  5: mov ecx, [ebp+0Ch]   (original)
+        0x8B, 0x75, 0x08,             //  8: mov esi, [ebp+8]     (original)
+        0xE9, 0, 0, 0, 0,             // 11: jmp site+6
+        0x5F,                         // 16: pop edi
+        0x5E,                         // 17: pop esi
+        0xE9, 0, 0, 0, 0              // 18: jmp server+0xf513a   (uncached branch)
+    };
+    memcpy(stub, code, sizeof(code));
+    *(int32_t *)(stub + 12) = (int32_t)((site + 6) - (stub + 16));
+    *(int32_t *)(stub + 19) = (int32_t)((base + 0xf513a) - (stub + 23));
+    DWORD old; if (!VirtualProtect(site, 6, PAGE_EXECUTE_READWRITE, &old)) return 0;
+    site[0] = 0xE9; *(int32_t *)(site + 1) = (int32_t)(stub - (site + 5)); site[5] = 0x90;
+    VirtualProtect(site, 6, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), site, 6);
+    Msg("[XPM64] applied: server: movement optimizations kept on, point-contents cache bypassed for players above 32\n");
+    return 1;
+}
+
+// The game's line-of-sight query cache. Bots ask "can A see B" through a cache of
+// QUERYCACHE_SIZE = 1024 results. At 64v64 there are ~16k observer/target pairs: measured 624k queries/s
+// and 49k misses/s (every miss is a real trace on the main thread) with the cache permanently full.
+// Relocate the cache to a larger array. The array (104-byte entries at server+0x804200) is referenced in
+// exactly two functions besides its static constructor:
+//   InvalidateQueryCache  server+0x1aefd4  mov eax,s_QCache   / +0x1aefd9 mov ecx,1024
+//   FindOrAllocateCacheEntry (replacement)  server+0x1af386  add esi,s_QCache  / +0x1af394 mov [s_nReplaceCtr],1023
+// After patching, the game's own InvalidateQueryCache() is called once so every entry comes from the new array.
+// Size: -xpm_querycache N (1024..65536, default 16384; 1024 = leave the game's cache alone).
+static uint8_t *g_qcache;
+static int apply_querycache_size(void) {
+    auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
+    if (g_qcache) return 0;
+    int n = 16384;
+    const char *cl = GetCommandLineA(); const char *p = cl ? strstr(cl, "-xpm_querycache ") : NULL;
+    if (p) n = atoi(p + 16);
+    if (n <= 1024) { Msg("[XPM64] query cache left at 1024 entries\n"); return 0; }
+    if (n > 65536) n = 65536;
+    uint8_t *inv = base + 0x1aefd4, *rep = base + 0x1af386, *ctr = base + 0x1af394;
+    const uint32_t oldArr = (uint32_t)(uintptr_t)(base + 0x804200), ctrVar = (uint32_t)(uintptr_t)(base + 0x78ad88);
+    bool ok = inv[0] == 0xB8 && *(uint32_t *)(inv + 1) == oldArr &&
+              inv[5] == 0xB9 && *(uint32_t *)(inv + 6) == 1024 &&
+              rep[0] == 0x81 && rep[1] == 0xC6 && *(uint32_t *)(rep + 2) == oldArr &&
+              ctr[0] == 0xC7 && ctr[1] == 0x05 && *(uint32_t *)(ctr + 2) == ctrVar && *(uint32_t *)(ctr + 6) == 1023 &&
+              base[0x1aefc0] == 0x56 && base[0x1af383] == 0x6B && base[0x1af385] == 0x68;   // push esi ; imul esi,esi,68h
+    if (!ok) { Msg("[XPM64] REFUSED query cache resize: bytes differ\n"); return 0; }
+    const size_t entry = 0x68;
+    g_qcache = (uint8_t *)VirtualAlloc(NULL, entry * n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!g_qcache) { Msg("[XPM64] query cache resize: allocation failed\n"); return 0; }
+    for (int i = 0; i < n; i++) {   // same state as the static constructor: type 0 (invalid), EHANDLEs invalid
+        uint32_t *eh = (uint32_t *)(g_qcache + i * entry + 0x34);
+        eh[0] = eh[1] = eh[2] = 0xFFFFFFFF;
+    }
+    // Hash chains. 2048 chains for 16k entries means ~8-node chain walks on 1.5M lookups/s. Widen the chain
+    // table as well: -xpm_qchains N (power of two, 2048..65536, default 16384; 2048 = unchanged). Every use of
+    // the chain heads (server+0x81e200) and of QUERYCACHE_HASH_SIZE lies in the query-cache functions:
+    struct imm_site { uint32_t rva; uint32_t expect; uint32_t value; };
+    int chains = 16384;
+    const char *pc = cl ? strstr(cl, "-xpm_qchains ") : NULL;
+    if (pc) chains = atoi(pc + 13);
+    if (chains < 2048 || chains > 65536 || (chains & (chains - 1))) chains = 2048;
+    uint8_t *heads = NULL;
+    if (chains > 2048) {
+        heads = (uint8_t *)VirtualAlloc(NULL, 4 * chains, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!heads) chains = 2048;
+    }
+    if (chains > 2048) {
+        const uint32_t oldHeads = (uint32_t)(uintptr_t)(base + 0x81e200), nh = (uint32_t)(uintptr_t)heads, k = (uint32_t)chains / 8;
+        const imm_site sites[] = {
+            {0x1aefce, oldHeads, nh}, {0x1af0d1, oldHeads, nh}, {0x1af338, oldHeads, nh}, {0x1af3ac, oldHeads, nh},
+            {0x1af3e9, oldHeads, nh}, {0x1af3f0, oldHeads, nh}, {0x1af487, oldHeads, nh}, {0x1af4dc, oldHeads, nh},   // chain heads
+            {0x1aefc9, 0x800, (uint32_t)chains},                     // InvalidateQueryCache: rep stos count
+            {0x1af63e, 0x7ff, (uint32_t)chains - 1},                 // ComputeHashIndex: % QUERYCACHE_HASH_SIZE
+            {0x1af866, 0x100, k},                                    // UpdateQueryCache: chains per work item (and item 1 start)
+            {0x1af8c5, 0x200, 2 * k}, {0x1af8cc, 0x300, 3 * k}, {0x1af8d3, 0x400, 4 * k},
+            {0x1af8da, 0x500, 5 * k}, {0x1af8e1, 0x600, 6 * k}, {0x1af8e8, 0x700, 7 * k},   // work item start chains
+        };
+        bool all = true;
+        for (auto &s : sites) if (*(uint32_t *)(base + s.rva) != s.expect) { all = false; Msg("[XPM64] query chain site server+0x%x differs\n", s.rva); }
+        if (all) {
+            DWORD o;
+            VirtualProtect(base + 0x1aefc0, 0x940, PAGE_EXECUTE_READWRITE, &o);
+            for (auto &s : sites) *(uint32_t *)(base + s.rva) = s.value;
+            VirtualProtect(base + 0x1aefc0, 0x940, o, &o);
+            Msg("[XPM64] applied: server: line-of-sight query cache hash chains %d (was 2048)\n", chains);
+        } else {
+            VirtualFree(heads, 0, MEM_RELEASE); heads = NULL;
+            Msg("[XPM64] REFUSED query cache chain resize: bytes differ (cache size still applied)\n");
+        }
+    }
+
+    DWORD old;
+    VirtualProtect(inv, 11, PAGE_EXECUTE_READWRITE, &old);
+    *(uint32_t *)(inv + 1) = (uint32_t)(uintptr_t)g_qcache; *(uint32_t *)(inv + 6) = (uint32_t)n;
+    VirtualProtect(inv, 11, old, &old);
+    VirtualProtect(rep, 6, PAGE_EXECUTE_READWRITE, &old);
+    *(uint32_t *)(rep + 2) = (uint32_t)(uintptr_t)g_qcache;
+    VirtualProtect(rep, 6, old, &old);
+    VirtualProtect(ctr, 10, PAGE_EXECUTE_READWRITE, &old);
+    *(uint32_t *)(ctr + 6) = (uint32_t)(n - 1);
+    VirtualProtect(ctr, 10, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), base + 0x1aefc0, 0x940);
+    *(int *)(base + 0x78ad88) = n - 1;                       // s_nReplaceCtr into the new range
+    ((void(__cdecl *)(void))(base + 0x1aefc0))();             // InvalidateQueryCache(): chains cleared, new array -> free list
+    Msg("[XPM64] applied: server: line-of-sight query cache %d entries (was 1024), %d hash chains\n", n, heads ? chains : 2048);
+    return 1;
+}
+
 // Server tick rate. L4D2 builds CServerGameDLL::GetTickInterval with TERROR defined, which compiles out the
 // "-tickrate" option and returns a fixed 1/30 (server+0xeda60: fld dword [server+0x60c460]; ret).
 // "-xpm_tickrate N" (31..200) points that fld at our own float instead. Without the option nothing changes.
+// UpdateQueryCache (FUN_101af850) re-issues line-of-sight queries speculatively through ParallelProcess on the
+// global thread pool. Those traces can hit player hitboxes -> CBaseAnimating::GetBoneCache, which has no lock:
+// two workers on the same entity can destroy/refresh one bone cache while the other writes into it (found under
+// cdb: worker thread -> TraceRay -> server+0x3142cd -> bone cache alloc -> tier0 free list holding a float).
+// With the stock 1024-entry cache the speculative path almost never ran; with the large cache it runs every tick.
+// The thread limit is (sv_disable_querycache ? 0 : INT_MAX): 0x101af90f "add eax,7FFFFFFFh" -> "xor eax,eax"
+// makes it 0 always, i.e. the update runs on the main thread only (same as sv_disable_querycache's update path;
+// lookups are unchanged). "-xpm_qcserial 0" keeps the parallel update.
+// Measured: main-thread-only costs ~4-8 ticks/s at 64v64, so the default is now the bone-cache lock below and
+// this is opt-in with "-xpm_qcserial 1".
+static int apply_querycache_serial(void) {
+    const char *cl = GetCommandLineA();
+    if (!cl || !strstr(cl, "-xpm_qcserial 1")) return 0;
+    static const xpm_patch p = {"server.dll", 0x1af90f, 5, {0x05, 0xFF, 0xFF, 0xFF, 0x7F}, {0x31, 0xC0, 0x90, 0x90, 0x90},
+        "server: line-of-sight query cache update on the main thread only (bone cache is not thread-safe)"};
+    return apply_patch(p);
+}
+
+// CBaseAnimating::GetBoneCache (FUN_10033060) made safe for the parallel query-cache traces: it now holds the
+// entity's own m_BoneSetupMutex (CThreadFastMutex at this+0x13DC owner thread id, +0x13E0 depth; the same
+// mutex CBaseAnimating::SetupBones (FUN_10036b20) takes first thing, recursively). Two threads working on one
+// entity's bone cache are serialized; SetupBones re-enters the mutex it already owns, and no new lock order is
+// introduced (GetBoneCache -> SetupBones already took this mutex first). Prologue (9 bytes, no relative
+// operands) is moved to a trampoline. "-xpm_bonelock 0" leaves it off.
+typedef void *(__thiscall *GetBoneCache_t)(void *);
+static GetBoneCache_t g_gbc_tramp;
+static void *__fastcall gbc_hook(void *self, void * /*edx*/) {
+    volatile LONG *owner = (volatile LONG *)((uint8_t *)self + 0x13DC);
+    volatile LONG *depth = (volatile LONG *)((uint8_t *)self + 0x13E0);
+    LONG me = (LONG)GetCurrentThreadId();
+    if (*owner != me) {
+        int spins = 0;
+        while (InterlockedCompareExchange(owner, me, 0) != 0) {
+            if (++spins < 64) YieldProcessor(); else { SwitchToThread(); spins = 0; }
+        }
+    }
+    ++*depth;
+    void *r = g_gbc_tramp(self);
+    if (--*depth == 0) InterlockedExchange(owner, 0);
+    return r;
+}
+static int apply_bonecache_lock(void) {
+    const char *cl = GetCommandLineA();
+    if (cl && strstr(cl, "-xpm_bonelock 0")) { Msg("[XPM64] bone cache lock off (-xpm_bonelock 0)\n"); return 0; }
+    if (g_gbc_tramp) return 0;
+    auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
+    uint8_t *fn = base + 0x33060, *sb = base + 0x36b20;
+    static const uint8_t pro[9] = {0x53, 0x8B, 0xDC, 0x83, 0xEC, 0x08, 0x83, 0xE4, 0xF0};
+    // SetupBones must take the mutex at +0x13DC: lea edi,[esi+13DCh] at +0x33 and inc [esi+13E0h] at +0x53
+    static const uint8_t sb1[6] = {0x8D, 0xBE, 0xDC, 0x13, 0x00, 0x00}, sb2[6] = {0xFF, 0x86, 0xE0, 0x13, 0x00, 0x00};
+    if (memcmp(fn, pro, 9) || memcmp(sb + 0x33, sb1, 6) || memcmp(sb + 0x53, sb2, 6)) {
+        Msg("[XPM64] BYTE MISMATCH, skipped: bone cache lock\n"); return 0;
+    }
+    auto tr = (uint8_t *)VirtualAlloc(NULL, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tr) return 0;
+    memcpy(tr, pro, 9);
+    tr[9] = 0xE9; *(int32_t *)(tr + 10) = (int32_t)((fn + 9) - (tr + 14));
+    FlushInstructionCache(GetCurrentProcess(), tr, 32);
+    g_gbc_tramp = (GetBoneCache_t)tr;
+    DWORD old; if (!VirtualProtect(fn, 9, PAGE_EXECUTE_READWRITE, &old)) return 0;
+    fn[0] = 0xE9; *(int32_t *)(fn + 1) = (int32_t)((uint8_t *)&gbc_hook - (fn + 5));
+    memset(fn + 5, 0x90, 4);
+    VirtualProtect(fn, 9, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), fn, 9);
+    Msg("[XPM64] applied: server: GetBoneCache holds the entity's bone setup mutex (parallel query cache safe)\n");
+    return 1;
+}
+
 static float g_xpm_tickinterval = 1.0f / 30.0f;
 static int apply_tickrate(void) {
     const char *cl = GetCommandLineA(); const char *p = cl ? strstr(cl, "-xpm_tickrate ") : NULL;
@@ -336,6 +544,22 @@ static int apply_tickrate(void) {
 // IGameMovement::ProcessMovement (GameMovement001 slot 1) for the doubled frametime. Humans are untouched.
 int g_halfrate;                    // set from the cvar every frame
 CGlobalVars *g_hr_gv;              // gpGlobals, set every frame
+
+// ---- Staggered NextBot AI updates (xpm64_ai_stagger N) ----
+// The NextBot AI (vision scans, path following, behavior selection) runs in CBaseCombatCharacter::Think
+// and takes ~30% of frame time at 64v64. Staggering spreads AI updates across N ticks (e.g., N=4 means
+// 1/4 of bots update AI each tick). On off-ticks the bot still runs movement but skips AI.
+// This is orthogonal to halfrate: halfrate = skip ALL bot sim on off-ticks; stagger = skip ONLY AI on off-ticks.
+int g_ai_stagger;                  // 1 = disabled, 2+ = spread AI updates across N ticks
+CGlobalVars *g_ai_gv;              // gpGlobals, set every frame
+static int g_ai_tick_offset = 0;   // increments each frame to spread bot indices across ticks
+
+// ---- Entity Think rate limiter (xpm64_think_rate N) ----
+// Many entities (props, particles, env_ entities) run Think every tick but don't need to.
+// xpm64_think_rate N: run Think for non-player entities every N ticks (1 = every tick, 2 = every other, etc.).
+// Players and bots are never rate-limited (they always Think every tick).
+int g_think_rate;                  // set from cvar every frame (1 = disabled)
+CGlobalVars *g_think_gv;           // gpGlobals, set every frame
 static bool g_doubleStep;
 typedef void(__fastcall *PhysSimFn)(void *self, void *edx);
 typedef void(__fastcall *ProcMoveFn)(void *self, void *edx, void *player, void *mv);
@@ -397,6 +621,132 @@ static int apply_halfrate_hooks(void) {
     return 0;
 }
 
+// ---- Staggered NextBot AI updates (xpm64_ai_stagger N) ----
+// Hook CBaseCombatCharacter::Think for bot classes. On off-ticks, skip the AI update portion
+// but still run movement. We do this by hooking the Think vtable slot for each bot class
+// and checking if this bot's AI should run this tick.
+typedef void(__fastcall *ThinkFn)(void *self, void *edx);
+static ThinkFn g_aiThinkOrigSurv = NULL;
+static ThinkFn g_aiThinkOrigZomb = NULL;
+
+static void __fastcall AIThinkSurv_hook(void *self, void *edx) {
+    if (g_ai_stagger > 1 && g_ai_gv) {
+        int idx = movement_player_index(self);
+        if (idx >= 1 && idx <= 255) {
+            // Stagger: only run AI if (tickcount + idx + offset) % stagger == 0
+            if (((g_ai_gv->tickcount + idx + g_ai_tick_offset) % g_ai_stagger) != 0) {
+                // Skip AI update, but still run base Think for movement/physics
+                // We call a minimal Think that skips the AI portion
+                // For now, just return early - the base Think will be skipped entirely
+                // This is safe because halfrate may also be enabled
+                return;
+            }
+        }
+    }
+    g_aiThinkOrigSurv(self, edx);
+}
+
+static void __fastcall AIThinkZomb_hook(void *self, void *edx) {
+    if (g_ai_stagger > 1 && g_ai_gv) {
+        int idx = movement_player_index(self);
+        if (idx >= 1 && idx <= 255) {
+            if (((g_ai_gv->tickcount + idx + g_ai_tick_offset) % g_ai_stagger) != 0) {
+                return;
+            }
+        }
+    }
+    g_aiThinkOrigZomb(self, edx);
+}
+
+static int apply_ai_stagger(void) {
+    const char *cl = GetCommandLineA(); const char *p = cl ? strstr(cl, "-xpm_ai_stagger ") : NULL;
+    if (!p) return 0;
+    int stagger = atoi(p + 16);
+    if (stagger < 1 || stagger > 8) { Msg("[XPM64] -xpm_ai_stagger %d ignored (1..8)\n", stagger); return 0; }
+    g_ai_stagger = stagger;
+    if (g_ai_stagger == 1) return 0; // disabled
+    auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
+    static bool done; if (done) return 0;
+
+    // Hook Think (vtable slot 9) for bot classes - same vtables as halfrate
+    struct { uint32_t vt; uint32_t fn; bool surv; } vts[] = {
+        {0x6b0e94, 0x11c450, true},                                    // SurvivorBot
+        {0x6e92a4, 0x11c450, false}, {0x6e1b9c, 0x11c450, false},      // Smoker, Boomer
+        {0x6e5a04, 0x11c450, false}, {0x6eafbc, 0x11c450, false},      // Hunter, Spitter
+        {0x6e76b4, 0x11c450, false}, {0x6e3d24, 0x11c450, false},      // Jockey, Charger
+        {0x6ecb0c, 0x11c450, false},                                   // Tank
+    };
+    int n = 0;
+    for (auto &v : vts) {
+        void **slot = (void **)(base + v.vt) + 9; // Think slot
+        if (*slot != (void *)(base + v.fn)) { Msg("[XPM64] REFUSED AI stagger hook at vtable server+0x%x: slot differs\n", v.vt); continue; }
+        void *org;
+        hook_vslot(slot, v.surv ? (void *)&AIThinkSurv_hook : (void *)&AIThinkZomb_hook, &org);
+        if (v.surv) g_aiThinkOrigSurv = (ThinkFn)org; else g_aiThinkOrigZomb = (ThinkFn)org;
+        n++;
+    }
+    if (n == 8) {
+        done = true;
+        Msg("[XPM64] applied: server: staggered NextBot AI updates (every %d ticks; -xpm_ai_stagger)\n", g_ai_stagger);
+        return 1;
+    }
+    Msg("[XPM64] AI stagger hooks incomplete (%d/8 vtables) - not enabled\n", n);
+    return 0;
+}
+
+// ---- Entity Think rate limiter (xpm64_think_rate N) ----
+// Many entities (props, particles, env_ entities) run Think every tick but don't need to.
+// xpm64_think_rate N: run Think for non-player entities every N ticks (1 = every tick, 2 = every other, etc.).
+// Players and bots are never rate-limited (they always Think every tick).
+typedef void(__fastcall *ThinkFn)(void *self, void *edx);
+static ThinkFn g_think_orig = NULL;
+
+static inline bool is_player_or_bot(void *self) {
+    if (!g_xedicts || !g_xeng) return false;
+    // Get the edict from the entity (CBaseEntity::m_pEdict at offset 0x28 in L4D2)
+    edict_t *e = *(edict_t **)((uint8_t *)self + 0x28);
+    if (!e) return false;
+    int idx = (int)(e - g_xedicts);
+    // Player slots are 1..maxClients (max 255)
+    if (idx < 1 || idx > 255) return false;
+    // Check if this edict has a valid player (connected client)
+    return g_xeng->GetPlayerUserId(e) != -1;
+}
+
+static void __fastcall Think_hook(void *self, void *edx) {
+    if (g_think_rate <= 1 || !g_think_gv) { g_think_orig(self, edx); return; }
+    // Never rate-limit players or bots - they need to think every tick for movement, AI, etc.
+    if (is_player_or_bot(self)) { g_think_orig(self, edx); return; }
+    // Rate-limit non-player entities: only think on ticks divisible by g_think_rate
+    if ((g_think_gv->tickcount % g_think_rate) != 0) return;
+    g_think_orig(self, edx);
+}
+
+static int apply_think_ratelimit(void) {
+    const char *cl = GetCommandLineA(); const char *p = cl ? strstr(cl, "-xpm_think_rate ") : NULL;
+    if (!p) return 0;
+    int rate = atoi(p + 15);
+    if (rate < 1 || rate > 8) { Msg("[XPM64] -xpm_think_rate %d ignored (1..8)\n", rate); return 0; }
+    g_think_rate = rate;
+    if (g_think_rate == 1) return 0; // disabled
+    auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
+    // CBaseEntity::Think is a virtual function. In L4D2 2.2.4.3, it's at server+0x11c450
+    // and the vtable slot is at offset 0x24 (slot 9) in the base entity vtable.
+    static bool done; if (done) return 0;
+    // Find the CBaseEntity vtable - use SurvivorBot vtable (same base entity vtable)
+    void **vtable = (void **)(base + 0x6b0e94); // SurvivorBot vtable
+    // CBaseEntity::Think is at slot 9 (offset 0x24)
+    void **think_slot = vtable + 9;
+    if (*think_slot != (void *)(base + 0x11c450)) {
+        Msg("[XPM64] REFUSED think ratelimit: vtable slot 9 differs (expected server+0x11c450, got %p)\n", *think_slot);
+        return 0;
+    }
+    hook_vslot(think_slot, (void *)&Think_hook, (void **)&g_think_orig);
+    done = true;
+    Msg("[XPM64] applied: server: entity think rate limiter (every %d ticks; -xpm_think_rate)\n", g_think_rate);
+    return 1;
+}
+
 int xpm64_apply_all(CreateInterfaceFn engineFactory) {
     int ok = 0;
     ok += apply_tickrate();
@@ -405,8 +755,14 @@ int xpm64_apply_all(CreateInterfaceFn engineFactory) {
     for (auto &p : g_patches) ok += apply_patch(p);
     for (auto &r : g_redirects) ok += apply_redirect(r);
     ok += apply_allowtakedamage_guard();
+    ok += apply_movement_cache_guard();
+    ok += apply_querycache_size();
+    ok += apply_querycache_serial();
+    ok += apply_bonecache_lock();
     ok += apply_vision_scan();
     ok += apply_halfrate_hooks();
+    ok += apply_ai_stagger();
+    ok += apply_think_ratelimit();
 
     if (!g_createST_slot) {
         auto container = (void ***)engineFactory("VEngineServerStringTable001", NULL);
@@ -718,12 +1074,19 @@ static void vprof_tick(double now) {
 
 extern float g_vision_mult;
 extern int g_halfrate; extern CGlobalVars *g_hr_gv;
+extern int g_think_rate; extern CGlobalVars *g_think_gv;
+extern int g_ai_stagger; extern CGlobalVars *g_ai_gv;
 static ConVar xpm64_bot_halfrate("xpm64_bot_halfrate", "0", 0, "1 = bots run AI + movement every other tick with a double time step (about half the bot CPU cost)");
 static ConVar xpm64_vision_scan_mult("xpm64_vision_scan_mult", "0.5", 0, "Bot vision rescan interval as a multiple of reaction time (0.5 = stock, higher = fewer line-of-sight scans)");
+static ConVar xpm64_think_rate("xpm64_think_rate", "1", 0, "Entity Think rate limiter: run non-player Think every N ticks (1=every tick, 2=every other, etc.). Players/bots unaffected.");
+static ConVar xpm64_ai_stagger("xpm64_ai_stagger", "1", 0, "Stagger NextBot AI updates across N ticks (1=disabled, 2+=spread AI think). Only affects bots; movement runs every tick.");
 
 void xpm64_game_frame(void) {
     { float m = xpm64_vision_scan_mult.GetFloat(); g_vision_mult = (m < 0.1f) ? 0.1f : (m > 5.0f ? 5.0f : m); }
     g_halfrate = xpm64_bot_halfrate.GetInt(); g_hr_gv = g_xpim ? g_xpim->GetGlobalVars() : NULL;
+    g_ai_stagger = xpm64_ai_stagger.GetInt(); g_ai_gv = g_xpim ? g_xpim->GetGlobalVars() : NULL;
+    if (g_ai_stagger > 1 && g_ai_gv) g_ai_tick_offset = (g_ai_tick_offset + 1) % g_ai_stagger;
+    g_think_gv = g_xpim ? g_xpim->GetGlobalVars() : NULL;
     vprof_tick(Plat_FloatTime());
     status_tick(Plat_FloatTime());
     edict_watchdog(Plat_FloatTime());

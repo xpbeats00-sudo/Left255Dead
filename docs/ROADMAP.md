@@ -15,8 +15,17 @@ the bot manager filling a whole team in one frame (entity exhaustion), and a dam
 
 ## Phase 3 - Steady 60 fps at 64 v 64 🟡 in progress
 Done: tick rate unlock, CPU pinning to performance cores (+22 %), XPMod bot aim-trace fix (+21 %), console spam
-removed. Now at ~50 of 60 ticks per second. Remaining cost is the game's own bot movement and AI; plugins are
-about 1 % of server time.
+removed, and a 16x larger line-of-sight cache with more hash chains (+10-15 %; bots ask "can I see that?"
+about 600,000 times a second at 64 v 64).
+
+Stability: 30-minute 64 v 64 runs without a crash. Fixed on the way: a data race in the game's bone cache that
+the bigger cache exposed (the speculative cache refresh runs on several threads; each bone-cache lookup now
+holds that entity's own bone lock), and an entity leak from surplus infected bots that briefly join the
+survivor team and drop a medkit and pills when they are kicked (~17 entities a minute until the server ran
+out). The autopilot also removes special infected that have been stuck for 20 seconds.
+
+Now: 57-59 of 60 ticks per second while the fight keeps going, 48-52 when special infected get stuck out of
+reach or pinned against the 64-survivor crowd. That stuck state is the remaining work for this phase.
 
 ## Phase 4 - 255 players in one lobby ⬜
 Fill to 255 with real bots and humans, keep 60 fps. Needs Phase 3's per-tick budget, more entity headroom,
@@ -30,5 +39,5 @@ aren't affected.
 Higher tick rates (the unlock already supports up to 200), signed release builds of the plugin and dashboard,
 and support for more server setups.
 
-Want to help with a phase? Say so in [Discussions](https://github.com/xpbeats00-sudo/XPM-8/discussions) or
+Want to help with a phase? Say so in [Discussions](https://github.com/xpbeats00-sudo/Left255Dead/discussions) or
 on [Discord](https://discord.gg/pnkCAGHFgH).

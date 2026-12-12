@@ -4,7 +4,7 @@ Thanks for helping get 255 survivors into one server.
 
 ## Ways to help
 - **Test runs.** Run a big bot game, then post the `[XPM64] STATUS` lines (clients, entities, ticks/s) and your
-  CPU model in [Discussions](https://github.com/xpbeats00-sudo/XPM-8/discussions). Numbers from different
+  CPU model in [Discussions](https://github.com/xpbeats00-sudo/Left255Dead/discussions). Numbers from different
   hardware are gold.
 - **Crash reports.** Attach the crash dump or the server console tail and what you were doing. Use the
   bug-report issue template.
