@@ -367,12 +367,12 @@ static int apply_movement_cache_guard(void) {
 //   InvalidateQueryCache  server+0x1aefd4  mov eax,s_QCache   / +0x1aefd9 mov ecx,1024
 //   FindOrAllocateCacheEntry (replacement)  server+0x1af386  add esi,s_QCache  / +0x1af394 mov [s_nReplaceCtr],1023
 // After patching, the game's own InvalidateQueryCache() is called once so every entry comes from the new array.
-// Size: -xpm_querycache N (1024..262144, default 16384; 1024 = leave the game's cache alone).
+// Size: -xpm_querycache N (1024..262144, default 262144 since Phase 4; 1024 = leave the game's cache alone).
 static uint8_t *g_qcache;
 static int apply_querycache_size(void) {
     auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
     if (g_qcache) return 0;
-    int n = 16384;
+    int n = 262144;
     const char *cl = GetCommandLineA(); const char *p = cl ? strstr(cl, "-xpm_querycache ") : NULL;
     if (p) n = atoi(p + 16);
     if (n <= 1024) { Msg("[XPM64] query cache left at 1024 entries\n"); return 0; }
@@ -393,10 +393,10 @@ static int apply_querycache_size(void) {
         eh[0] = eh[1] = eh[2] = 0xFFFFFFFF;
     }
     // Hash chains. 2048 chains for 16k entries means ~8-node chain walks on 1.5M lookups/s. Widen the chain
-    // table as well: -xpm_qchains N (power of two, 2048..262144, default 16384; 2048 = unchanged). Every use of
+    // table as well: -xpm_qchains N (power of two, 2048..262144, default 262144; 2048 = unchanged). Every use of
     // the chain heads (server+0x81e200) and of QUERYCACHE_HASH_SIZE lies in the query-cache functions:
     struct imm_site { uint32_t rva; uint32_t expect; uint32_t value; };
-    int chains = 16384;
+    int chains = 262144;
     const char *pc = cl ? strstr(cl, "-xpm_qchains ") : NULL;
     if (pc) chains = atoi(pc + 13);
     if (chains < 2048 || chains > 262144 || (chains & (chains - 1))) chains = 2048;
@@ -833,7 +833,7 @@ typedef void(__thiscall *QcIssue_t)(void *);
 typedef void *(__thiscall *QcKeyCopy_t)(void *, void *);
 static QcIssue_t g_qc_issue_org;
 static QcKeyCopy_t g_qc_keycopy_org;
-static ConVar xpm64_qc_defer("xpm64_qc_defer", "0", 0, "Line-of-sight cache misses are computed by the thread pool instead of the main thread: 0 off (default), 1 expired+new (new = not visible until computed), 2 expired only, 3 expired+new (new = visible until computed)");
+static ConVar xpm64_qc_defer("xpm64_qc_defer", "3", 0, "Line-of-sight cache misses are computed by the thread pool instead of the main thread: 0 off (stock), 1 expired+new (new = not visible until computed), 2 expired only, 3 expired+new (new = visible until computed; default, +12 % at 126 v 126)");
 static unsigned g_qc_n_new, g_qc_n_stale, g_qc_n_sync, g_qc_n_first, g_qc_n_first_short, g_qc_n_rep_same, g_qc_n_rep_later;
 static const float QC_NEW_STAMP = -1.0e30f;
 static double g_qc_upd_ms; static unsigned g_qc_upd_calls; static double g_qc_upd_max_ms; static LONGLONG g_qc_sync_ticks; static unsigned g_qc_sync_last;
@@ -883,7 +883,15 @@ CON_COMMAND(xpm64_qcstats, "Line-of-sight cache: traces deferred to the thread p
     for (int w = 0; w < 2; w++) for (auto &c : g_qc_callers[w]) if (c.rva) Msg("[XPM64] QCCALLER %s server+0x%x %u\n", w ? "repeat" : "first", (unsigned)c.rva, c.n);
 }
 // diagnostics: wall time the main thread spends in UpdateQueryCache (it waits for the thread pool)
+static bool g_uas_ready;
+static int g_sleep_skipped, g_sleep_done;
+static int g_gsv_hit, g_gsv_miss, g_tv_hit, g_tv_miss, g_fv_hit, g_fv_miss, g_ts_run, g_ts_skipped, g_dg_hit, g_dg_miss;
+static void uas_pump(void);
+static float g_qc_keep;
+static float qc_keep_value(void);
 static void __cdecl qc_update_timed(void) {
+    if (g_uas_ready) uas_pump();
+    g_qc_keep = qc_keep_value();
     LARGE_INTEGER a, b, fq; QueryPerformanceCounter(&a);
     ((void(__cdecl *)(void))(g_server_base + 0x1af850))();
     QueryPerformanceCounter(&b); QueryPerformanceFrequency(&fq);
@@ -936,6 +944,408 @@ static int apply_bonecache_budget(void) {
     Msg("[XPM64] applied: server: bone cache budget %u KB (was 128 KB; no eviction under parallel traces)\n", kb);
     return 1;
 }
+// Survivor active-area-set refresh budget. Each time a survivor walks onto a new nav area,
+// CTerrorPlayer::PostThink calls UpdateActiveSet (server+0x335840, thiscall(entered, left), call site
+// server+0x338944): a flood fill of every nav area within zombie spawn range plus a pass over every area
+// visible from the new one, with a director-script lookup per visible area. With 126 survivors that is ~9 % of
+// the frame, and the result is shared anyway (the area flags are one bit per survivor CHARACTER, 8 in all).
+// The call site now only queues the request (latest entered area, first left area: the same merge the game's
+// own lazy mode does between a player's turns); xpm64_activeset_per_tick requests are run per tick, round-robin.
+// 0 = stock behaviour (run at once).
+static ConVar xpm64_activeset_per_tick("xpm64_activeset_per_tick", "1", 0, "Survivor active-area refreshes run per tick, the rest wait in a queue (0 = no limit, stock)");
+struct UasPending { void *self, *entered, *left; };
+static UasPending g_uas[256];
+static int g_uas_cursor, g_uas_lasttick, g_uas_queued, g_uas_run, g_uas_merged, g_uas_dropped;
+typedef void(__thiscall *UpdateActiveSet_t)(void *, void *, void *);
+static inline CGlobalVars *server_globals(void) { return g_server_base ? *(CGlobalVars **)(g_server_base + 0x7f7690) : NULL; }
+static void __fastcall uas_hook(void *self, void *edx, void *entered, void *left) {
+    UpdateActiveSet_t org = (UpdateActiveSet_t)(g_server_base + 0x335840);
+    edict_t *e = *(edict_t **)((uint8_t *)self + 0x28);
+    int idx = (e && g_xedicts) ? (int)(e - g_xedicts) : 0;
+    if (xpm64_activeset_per_tick.GetInt() <= 0 || idx < 1 || idx > 255) { org(self, entered, left); return; }
+    UasPending &p = g_uas[idx];
+    if (p.self == self) { p.entered = entered; if (!p.left) p.left = left; g_uas_merged++; }
+    else { p.self = self; p.entered = entered; p.left = left; }
+    g_uas_queued++;
+}
+// once per tick, before the player loop
+static void uas_pump(void) {
+    CGlobalVars *gv = server_globals(); if (!gv || !g_xedicts) return;
+    if (gv->tickcount < g_uas_lasttick) memset(g_uas, 0, sizeof(g_uas));   // new map: nav areas are gone
+    g_uas_lasttick = gv->tickcount;
+    int limit = xpm64_activeset_per_tick.GetInt(); if (limit <= 0) limit = 255;
+    UpdateActiveSet_t org = (UpdateActiveSet_t)(g_server_base + 0x335840);
+    for (int n = 0; n < 255 && limit > 0; n++) {
+        g_uas_cursor = g_uas_cursor % 255 + 1;
+        UasPending p = g_uas[g_uas_cursor];
+        if (!p.self) continue;
+        g_uas[g_uas_cursor].self = NULL;
+        edict_t *e = g_xedicts + g_uas_cursor;
+        if (e->IsFree() || (void *)e->GetUnknown() != p.self) { g_uas_dropped++; continue; }   // player left
+        org(p.self, p.entered, p.left);
+        g_uas_run++; limit--;
+    }
+}
+// Charger target scan. CCharge::UpdateAbility (server+0x363880) calls UpdateChargeTarget (server+0x363670) every
+// tick while not charging: a line-of-sight test to every survivor in range, per Charger. Run it every
+// xpm64_charge_scan_ticks ticks per Charger instead (staggered by object address); the potential target is at
+// most that many ticks old. 1 = stock.
+static ConVar xpm64_charge_scan_ticks("xpm64_charge_scan_ticks", "1", 0, "Chargers rescan for a charge target every N ticks (1 = every tick, stock; no measurable gain at 4)");
+static int g_chg_skipped, g_chg_run;
+static void __fastcall chg_hook(void *self, void *edx) {
+    int n = xpm64_charge_scan_ticks.GetInt();
+    CGlobalVars *gv = server_globals();
+    if (n > 1 && gv && ((gv->tickcount + (int)((uintptr_t)self >> 6)) % n) != 0) { g_chg_skipped++; return; }
+    g_chg_run++;
+    ((void(__thiscall *)(void *))(g_server_base + 0x363670))(self);
+}
+CON_COMMAND(xpm64_p4stats, "Phase 4 throttles: active-area refreshes and Charger scans since the last call") {
+    int pend = 0; for (int i = 1; i < 256; i++) if (g_uas[i].self) pend++;
+    Msg("[XPM64] P4STATS activeset queued=%d merged=%d run=%d dropped=%d pending=%d | charge scans run=%d skipped=%d | loop sleeps done=%d skipped=%d | script values cached=%d asked=%d | team visibility cached=%d asked=%d | teammate LOS cached=%d asked=%d | threat comparisons run=%d skipped=%d | danger checks cached=%d asked=%d\n",
+        g_uas_queued, g_uas_merged, g_uas_run, g_uas_dropped, pend, g_chg_run, g_chg_skipped, g_sleep_done, g_sleep_skipped, g_gsv_hit, g_gsv_miss, g_tv_hit, g_tv_miss, g_fv_hit, g_fv_miss, g_ts_run, g_ts_skipped, g_dg_hit, g_dg_miss);
+    g_uas_queued = g_uas_merged = g_uas_run = g_uas_dropped = g_chg_run = g_chg_skipped = g_sleep_done = g_sleep_skipped = g_gsv_hit = g_gsv_miss = g_tv_hit = g_tv_miss = g_fv_hit = g_fv_miss = g_ts_run = g_ts_skipped = g_dg_hit = g_dg_miss = 0;
+}
+static bool redirect_call5(uint8_t *site, const uint8_t *expect, void *target) {
+    if (memcmp(site, expect, 5)) return false;
+    DWORD o; if (!VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &o)) return false;
+    *(int32_t *)(site + 1) = (int32_t)((uint8_t *)target - (site + 5));
+    VirtualProtect(site, 5, o, &o); FlushInstructionCache(GetCurrentProcess(), site, 5);
+    return true;
+}
+// Dedicated-server main loop: dedicated+0x35a3 calls sys->Sleep(1) after EVERY frame, also when the frame
+// that just ran took longer than a tick. At 252 bots that is 1-2 ms of a ~27 ms frame spent asleep while the
+// server is already behind. The call site now goes through ded_sleep_hook: if the time since the previous pass
+// is 90 % of a tick or more (a full frame just ran and the next is due), it does not sleep; otherwise (the loop
+// is idling until the next tick) it sleeps as before. xpm64_ded_sleep_skip 0 = stock.
+static ConVar xpm64_ded_sleep_skip("xpm64_ded_sleep_skip", "0", 0, "Skip the dedicated loop's 1 ms sleep when the last frame overran the tick (0 = stock; no measurable gain)");
+static uint8_t *g_ded_base;
+static void __cdecl ded_sleep_hook(void) {
+    static LARGE_INTEGER last, fq; LARGE_INTEGER now;
+    if (!fq.QuadPart) QueryPerformanceFrequency(&fq);
+    QueryPerformanceCounter(&now);
+    double gap = (double)(now.QuadPart - last.QuadPart) / (double)fq.QuadPart; last = now;
+    CGlobalVars *gv = server_globals();
+    double tick = (gv && gv->interval_per_tick > 0.001f) ? gv->interval_per_tick : 1.0 / 60.0;
+    if (xpm64_ded_sleep_skip.GetBool() && gap >= tick * 0.9) { g_sleep_skipped++; return; }
+    g_sleep_done++;
+    void *sys = *(void **)(g_ded_base + 0xde3e0);
+    ((void(__thiscall *)(void *, int))(*(void ***)sys)[2])(sys, 1);
+}
+static int apply_ded_sleep(void) {
+    static bool done; if (done) return 0; done = true;
+    auto base = (uint8_t *)GetModuleHandleA("dedicated.dll"); if (!base) return 0;
+    uint8_t *s = base + 0x35a3;
+    static const uint8_t tail[9] = {0x8B, 0x11, 0x8B, 0x42, 0x08, 0x6A, 0x01, 0xFF, 0xD0};
+    if (s[0] != 0x8B || s[1] != 0x0D || *(uint32_t *)(s + 2) != (uint32_t)(uintptr_t)(base + 0xde3e0) || memcmp(s + 6, tail, 9)) {
+        Msg("[XPM64] BYTE MISMATCH, skipped: dedicated loop sleep\n"); return 0;
+    }
+    g_ded_base = base;
+    DWORD o; if (!VirtualProtect(s, 15, PAGE_EXECUTE_READWRITE, &o)) return 0;
+    s[0] = 0xE8; *(int32_t *)(s + 1) = (int32_t)((uint8_t *)&ded_sleep_hook - (s + 5));
+    memset(s + 5, 0x90, 10);
+    VirtualProtect(s, 15, o, &o); FlushInstructionCache(GetCurrentProcess(), s, 15);
+    Msg("[XPM64] applied: dedicated: no 1 ms sleep after a frame that overran its tick (xpm64_ded_sleep_skip)\n");
+    return 1;
+}
+// Director script values. CDirector::GetScriptValue(const char *key, int default) (server+0x262e10, thiscall,
+// 99 direct call sites) asks the VScript VM every time, and Left 4 DHooks detours it so that every call also
+// runs a SourcePawn forward (ABM uses it to raise the special-infected limits). Hot callers ask for the same
+// few keys again and again: once per nav area marked "cleared", once per player per tick. ~5 % of the frame at
+// 126 v 126. All 99 call sites now go through a small cache: the answer for (key text, default) is reused for
+// the rest of the tick, so the VM and the plugins are asked once per key per tick. xpm64_scriptvalue_cache 0
+// = stock.
+static ConVar xpm64_scriptvalue_cache("xpm64_scriptvalue_cache", "1", 0, "Reuse director script values (int) within a tick instead of asking the script VM and plugins every call (1 = on)");
+struct GsvEntry { void *self; int def, tick, value; char key[44]; };
+static GsvEntry g_gsv[64];
+static int g_gsv_next;
+static int __fastcall gsv_hook(void *self, void *edx, const char *key, int def) {
+    typedef int(__thiscall *Gsv_t)(void *, const char *, int);
+    Gsv_t org = (Gsv_t)(g_server_base + 0x262e10);
+    CGlobalVars *gv = server_globals();
+    if (!xpm64_scriptvalue_cache.GetBool() || !gv || !key || strlen(key) >= sizeof(g_gsv[0].key)) return org(self, key, def);
+    int tick = gv->tickcount;
+    for (int i = 0; i < 64; i++) {
+        GsvEntry &e = g_gsv[i];
+        if (e.tick == tick && e.def == def && e.self == self && !strcmp(e.key, key)) { g_gsv_hit++; return e.value; }
+    }
+    int v = org(self, key, def);
+    GsvEntry &e = g_gsv[g_gsv_next]; g_gsv_next = (g_gsv_next + 1) & 63;
+    e.self = self; e.def = def; e.tick = tick; e.value = v; strcpy(e.key, key);
+    g_gsv_miss++;
+    return v;
+}
+static int apply_scriptvalue_cache(void) {
+    static bool done; if (done) return 0; done = true;
+    auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
+    auto dos = (IMAGE_DOS_HEADER *)base; auto nt = (IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    auto sec = IMAGE_FIRST_SECTION(nt);   // .text
+    uint8_t *text = base + sec->VirtualAddress, *end = text + sec->Misc.VirtualSize - 5, *target = base + 0x262e10;
+    uint8_t *sites[128]; int n = 0;
+    for (uint8_t *p = text; p < end; p++)
+        if (*p == 0xE8 && p + 5 + *(int32_t *)(p + 1) == target) { if (n < 128) sites[n] = p; n++; }
+    if (n != 99 || sites[0] != base + 0x264a10 || sites[98] != base + 0x4abca3) {
+        Msg("[XPM64] BYTE MISMATCH, skipped: director script value cache (%d call sites)\n", n); return 0;
+    }
+    for (int i = 0; i < n; i++) {
+        DWORD o; if (!VirtualProtect(sites[i], 5, PAGE_EXECUTE_READWRITE, &o)) continue;
+        *(int32_t *)(sites[i] + 1) = (int32_t)((uint8_t *)&gsv_hook - (sites[i] + 5));
+        VirtualProtect(sites[i], 5, o, &o);
+    }
+    FlushInstructionCache(GetCurrentProcess(), text, sec->Misc.VirtualSize);
+    Msg("[XPM64] applied: server: director script values cached per tick (99 call sites; xpm64_scriptvalue_cache)\n");
+    return 1;
+}
+// "Can anyone on that team see this entity?" CDirectorTacticalServices::IsVisibleToTeam(const CBaseEntity *target,
+// int team, int modifiers, float maxRange, TerrorNavArea *area) (server+0x28fcc0, thiscall, ret 14h, 22 call
+// sites) tests the target's centre, feet and eyes against EVERY player on the team: up to 3 x 126 line-of-sight
+// checks when the answer is "no". Special-infected bot behaviours (Smoker, Hunter, Boomer, ...) ask it about
+// themselves from two or more places per update: ~9 % of the frame at 126 v 126. The answer for a player target
+// with the same arguments is now reused for xpm64_teamvis_cache_ms milliseconds of game time (default 500).
+// 0 = stock.
+static ConVar xpm64_teamvis_cache_ms("xpm64_teamvis_cache_ms", "500", 0, "Reuse 'is this player visible to that team' answers for this many milliseconds of game time (0 = ask every time, stock)");
+struct TeamVisEntry { const void *target, *area; int team, mods; float time, range; bool result, valid; };
+static TeamVisEntry g_tv[256];
+static bool __fastcall teamvis_hook(void *self, void *edx, const void *target, int team, int mods, float range, void *area) {
+    typedef bool(__thiscall *Tv_t)(void *, const void *, int, int, float, void *);
+    Tv_t org = (Tv_t)(g_server_base + 0x28fcc0);
+    float ttl = xpm64_teamvis_cache_ms.GetFloat() * 0.001f;
+    CGlobalVars *gv = server_globals();
+    edict_t *e = target ? *(edict_t **)((const uint8_t *)target + 0x28) : NULL;
+    int idx = (e && g_xedicts) ? (int)(e - g_xedicts) : 0;
+    if (ttl <= 0.0f || !gv || idx < 1 || idx > 255) return org(self, target, team, mods, range, area);
+    TeamVisEntry &c = g_tv[idx];
+    float now = gv->curtime;
+    if (c.valid && c.target == target && c.team == team && c.mods == mods && c.range == range && c.area == area
+        && now >= c.time && now - c.time < ttl) { g_tv_hit++; return c.result; }
+    bool r = org(self, target, team, mods, range, area);
+    c.target = target; c.area = area; c.team = team; c.mods = mods; c.range = range; c.time = now; c.result = r; c.valid = true;
+    g_tv_miss++;
+    return r;
+}
+// Point every direct "call rel32" to server+targetRva at hook instead. Refuses unless exactly `expect` sites exist.
+static int redirect_all_calls(uint32_t targetRva, void *hook, int expect, const char *what) {
+    auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
+    auto dos = (IMAGE_DOS_HEADER *)base; auto nt = (IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    auto sec = IMAGE_FIRST_SECTION(nt);   // .text
+    uint8_t *text = base + sec->VirtualAddress, *end = text + sec->Misc.VirtualSize - 5, *target = base + targetRva;
+    uint8_t *sites[128]; int n = 0;
+    for (uint8_t *p = text; p < end; p++)
+        if (*p == 0xE8 && p + 5 + *(int32_t *)(p + 1) == target) { if (n < 128) sites[n] = p; n++; }
+    if (n != expect) { Msg("[XPM64] BYTE MISMATCH, skipped: %s (%d call sites, expected %d)\n", what, n, expect); return 0; }
+    for (int i = 0; i < n; i++) {
+        DWORD o; if (!VirtualProtect(sites[i], 5, PAGE_EXECUTE_READWRITE, &o)) continue;
+        *(int32_t *)(sites[i] + 1) = (int32_t)((uint8_t *)hook - (sites[i] + 5));
+        VirtualProtect(sites[i], 5, o, &o);
+    }
+    FlushInstructionCache(GetCurrentProcess(), text, sec->Misc.VirtualSize);
+    Msg("[XPM64] applied: server: %s (%d call sites)\n", what, n);
+    return 1;
+}
+static int apply_teamvis_cache(void) {
+    static bool done; if (done) return 0; done = true;
+    auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
+    static const uint8_t tail[3] = {0xC2, 0x14, 0x00};   // an early "ret 14h" in the function: 5 stack arguments
+    if (base[0x28fcc0] != 0x55 || memcmp(base + 0x28fcdf, tail, 3)) { Msg("[XPM64] BYTE MISMATCH, skipped: team visibility cache\n"); return 0; }
+    return redirect_all_calls(0x28fcc0, (void *)&teamvis_hook, 22, "team visibility answers cached (xpm64_teamvis_cache_ms)");
+}
+// Survivor teammates looking at each other: two all-pairs loops, 126 x 125 pairs each.
+// (a) SurvivorTeamSituation's per-friend functor (inside server+0x3a6100) calls
+//     vision->IsAbleToSee(friend, DISREGARD_FOV) for EVERY friend on EVERY bot update: ~157,000 line-of-sight
+//     lookups a second at 126 survivors. The virtual call at server+0x3a6698 now goes through friendsee_hook,
+//     which keeps the answer per (bot, friend) pair for about xpm64_friend_los_ms (default 1000, +/-25 % per
+//     pair so they do not all expire together). The line-of-sight cache behind it already holds answers 1 s.
+// (b) CTerrorPlayer::CheckFriendSightings (server+0x34da40, called from PostThink at server+0x338d0f) repeats
+//     the scan every 0.5 s per survivor for speech/orphan timers. It now runs at most every
+//     xpm64_friend_sight_sec seconds per player (default 1.5).
+// 0 = stock for either.
+static ConVar xpm64_friend_los_ms("xpm64_friend_los_ms", "1000", 0, "Survivor bots reuse 'can I see this teammate' for about this many ms (0 = ask every update, stock)");
+static ConVar xpm64_friend_sight_sec("xpm64_friend_sight_sec", "0", 0, "Seconds between a survivor's teammate-sighting scans (0 = stock 0.5 s; no measurable gain at 1.5)");
+struct FriendSee { float t; bool r; };
+static FriendSee g_fv[256][256];
+static float g_fs_last[256];
+static inline int ent_slot(const void *ent) {
+    edict_t *e = ent ? *(edict_t **)((const uint8_t *)ent + 0x28) : NULL;
+    int idx = (e && g_xedicts) ? (int)(e - g_xedicts) : 0;
+    return (idx >= 1 && idx <= 255) ? idx : 0;
+}
+static bool __fastcall friendsee_hook(void *vision, void *edx, void *friendEnt, int fov, void *spot) {
+    typedef bool(__thiscall *See_t)(void *, void *, int, void *);
+    typedef void *(__thiscall *Get_t)(void *);
+    See_t org = (See_t)(*(void ***)vision)[0xD0 / 4];
+    float ttl = xpm64_friend_los_ms.GetFloat() * 0.001f;
+    CGlobalVars *gv = server_globals();
+    if (ttl <= 0.0f || !gv) return org(vision, friendEnt, fov, spot);
+    int f = ent_slot(friendEnt), me = 0;
+    if (f) {
+        void *bot = ((Get_t)(*(void ***)vision)[0xAC / 4])(vision);
+        void *ent = bot ? ((Get_t)(*(void ***)bot)[0xB0 / 4])(bot) : NULL;
+        me = ent_slot(ent);
+    }
+    if (!f || !me) return org(vision, friendEnt, fov, spot);
+    FriendSee &c = g_fv[me][f];
+    float now = gv->curtime;
+    float life = ttl * (0.75f + 0.5f * (float)((me * 31 + f * 17) & 15) / 16.0f);
+    if (c.t > 0.0f && now >= c.t && now - c.t < life) { g_fv_hit++; return c.r; }
+    bool r = org(vision, friendEnt, fov, spot);
+    c.t = now; c.r = r; g_fv_miss++;
+    return r;
+}
+static void __fastcall friendsight_hook(void *self, void *edx) {
+    float sec = xpm64_friend_sight_sec.GetFloat();
+    CGlobalVars *gv = server_globals();
+    int idx = ent_slot(self);
+    if (sec > 0.0f && gv && idx) {
+        float now = gv->curtime;
+        if (now >= g_fs_last[idx] && now - g_fs_last[idx] < sec) return;
+        g_fs_last[idx] = now;
+    }
+    ((void(__thiscall *)(void *))(g_server_base + 0x34da40))(self);
+}
+static int apply_friend_los(void) {
+    static bool done; if (done) return 0; done = true;
+    auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
+    int n = 0;
+    // (a) push 0; push 1; mov ecx,eax; mov eax,[edx+0D0h]; push edi; call eax
+    uint8_t *s = base + 0x3a6692;
+    static const uint8_t a[15] = {0x6A, 0x00, 0x6A, 0x01, 0x8B, 0xC8, 0x8B, 0x82, 0xD0, 0x00, 0x00, 0x00, 0x57, 0xFF, 0xD0};
+    DWORD o;
+    if (!memcmp(s, a, 15) && VirtualProtect(s + 6, 9, PAGE_EXECUTE_READWRITE, &o)) {
+        uint8_t *p = s + 6;                    // -> push edi; call friendsee_hook; nop nop nop
+        p[0] = 0x57; p[1] = 0xE8; *(int32_t *)(p + 2) = (int32_t)((uint8_t *)&friendsee_hook - (p + 6));
+        p[6] = p[7] = p[8] = 0x90;
+        VirtualProtect(s + 6, 9, o, &o); FlushInstructionCache(GetCurrentProcess(), s + 6, 9);
+        n++; Msg("[XPM64] applied: server: survivor bots reuse teammate line-of-sight answers (xpm64_friend_los_ms)\n");
+    } else Msg("[XPM64] BYTE MISMATCH, skipped: teammate line-of-sight reuse\n");
+    static const uint8_t b[5] = {0xE8, 0x2C, 0x4D, 0x01, 0x00};
+    if (redirect_call5(base + 0x338d0f, b, (void *)&friendsight_hook)) {
+        n++; Msg("[XPM64] applied: server: survivor teammate-sighting scan interval (xpm64_friend_sight_sec)\n");
+    } else Msg("[XPM64] BYTE MISMATCH, skipped: teammate-sighting scan interval\n");
+    return n;
+}
+// Survivor bot threat ranking. SurvivorIntention::Update (server+0x3a2730) insertion-sorts the bot's whole
+// recognized-threat list on EVERY update, asking IContextualQuery::SelectMoreDangerousThreat(me, subject,
+// threat1, threat2) for each neighbouring pair; every question runs through the behaviour stack (two action
+// handlers, line-of-sight lookups). With 100+ special infected recognized by each of 126 bots this was ~20 % of
+// the frame (profile p4_r2). The comparison call at server+0x3a2c4b now goes through threatsort_hook: a bot
+// re-ranks on one update out of xpm64_threat_sort_every; on the others the hook answers "the one already in
+// front stays in front" (threat2), which ends each insertion step at once and leaves the list as it was.
+// New threats wait at the tail until the next ranked update. 1 = stock.
+static ConVar xpm64_threat_sort_every("xpm64_threat_sort_every", "1", 0, "Survivor bots re-rank their threat list every Nth update (1 = every update, stock)");
+struct ThreatSortState { int tick; unsigned ctr; bool skip; };
+static ThreatSortState g_ts[256];
+static void *__fastcall threatsort_hook(void *self, void *edx, void *me, void *subject, void *t1, void *t2) {
+    typedef void *(__thiscall *Sel_t)(void *, void *, void *, void *, void *);
+    int n = xpm64_threat_sort_every.GetInt();
+    CGlobalVars *gv = server_globals();
+    int slot = (n > 1 && gv) ? ent_slot(subject) : 0;
+    if (slot) {
+        ThreatSortState &s = g_ts[slot];
+        if (s.tick != gv->tickcount) { s.tick = gv->tickcount; s.skip = ((s.ctr++ + (unsigned)slot) % (unsigned)n) != 0; }
+        if (s.skip) { g_ts_skipped++; return t2; }
+    }
+    g_ts_run++;
+    return ((Sel_t)(*(void ***)self)[0x1C / 4])(self, me, subject, t1, t2);
+}
+static int apply_threat_sort(void) {
+    static bool done; if (done) return 0; done = true;
+    auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
+    uint8_t *s = base + 0x3a2c4b;
+    // mov edx,[edi+1Ch]; push eax; lea ecx,[esi+14h]; call edx; test eax,eax
+    static const uint8_t a[11] = {0x8B, 0x57, 0x1C, 0x50, 0x8D, 0x4E, 0x14, 0xFF, 0xD2, 0x85, 0xC0};
+    DWORD o;
+    if (memcmp(s, a, 11) || !VirtualProtect(s, 9, PAGE_EXECUTE_READWRITE, &o)) { Msg("[XPM64] BYTE MISMATCH, skipped: threat ranking interval\n"); return 0; }
+    s[0] = 0x50; s[1] = 0x8D; s[2] = 0x4E; s[3] = 0x14;            // push eax; lea ecx,[esi+14h]
+    s[4] = 0xE8; *(int32_t *)(s + 5) = (int32_t)((uint8_t *)&threatsort_hook - (s + 9));
+    VirtualProtect(s, 9, o, &o); FlushInstructionCache(GetCurrentProcess(), s, 9);
+    Msg("[XPM64] applied: server: survivor bot threat ranking interval (xpm64_threat_sort_every)\n");
+    return 1;
+}
+// Line-of-sight cache: keep idle entries longer. The per-frame update (ProcessQueryCacheUpdate, worker threads)
+// KILLS an entry as soon as it is older than its interval and was not asked about since its last refresh
+// (server+0x1af4bf: comiss xmm1,[esi+5Ch]; jbe keep). A pair that is asked about less often than its interval
+// (1 s for vision) is therefore re-created as a brand-new entry every time: ~20,000 "new" pairs a second at
+// 126 v 126, each one a main-thread trace (stock) or a guessed answer (xpm64_qc_defer 1/3). The kill test now
+// uses interval x xpm64_qc_keep (default 4): an idle entry survives that long, and when it is asked about
+// again it is "expired", so deferral returns its last real answer and a worker refreshes it.
+// 1 = stock. Needs the larger cache (more live entries).
+static ConVar xpm64_qc_keep("xpm64_qc_keep", "4", 0, "Line-of-sight cache keeps an idle entry for this many times its interval before dropping it (1 = stock)");
+static float qc_keep_value(void) { float k = xpm64_qc_keep.GetFloat(); return (k >= 1.0f && k <= 60.0f) ? k : 1.0f; }
+static int apply_qc_keep(void) {
+    static bool done; if (done) return 0; done = true;
+    auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
+    uint8_t *s = base + 0x1af4bf;
+    static const uint8_t a[9] = {0x0F, 0x2F, 0x4E, 0x5C, 0x76, 0x5B, 0x38, 0x5E, 0x65};   // comiss; jbe +5B; cmp [esi+65h],bl
+    if (memcmp(s, a, 9)) { Msg("[XPM64] BYTE MISMATCH, skipped: line-of-sight cache keep time\n"); return 0; }
+    g_qc_keep = 1.0f;
+    uint8_t *stub = (uint8_t *)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!stub) return 0;
+    uint8_t *p = stub;
+    *p++ = 0xF3; *p++ = 0x0F; *p++ = 0x10; *p++ = 0x56; *p++ = 0x5C;                       // movss xmm2,[esi+5Ch]
+    *p++ = 0xF3; *p++ = 0x0F; *p++ = 0x59; *p++ = 0x15; *(uint32_t *)p = (uint32_t)(uintptr_t)&g_qc_keep; p += 4;   // mulss xmm2,[g_qc_keep]
+    *p++ = 0x0F; *p++ = 0x2F; *p++ = 0xCA;                                                 // comiss xmm1,xmm2
+    *p++ = 0x0F; *p++ = 0x86; *(int32_t *)p = (int32_t)((base + 0x1af520) - (p + 4)); p += 4;   // jbe keep
+    *p++ = 0xE9; *(int32_t *)p = (int32_t)((base + 0x1af4c5) - (p + 4)); p += 4;                // jmp kill
+    DWORD o; if (!VirtualProtect(s, 6, PAGE_EXECUTE_READWRITE, &o)) return 0;
+    s[0] = 0xE9; *(int32_t *)(s + 1) = (int32_t)(stub - (s + 5)); s[5] = 0x90;
+    VirtualProtect(s, 6, o, &o); FlushInstructionCache(GetCurrentProcess(), s, 6);
+    Msg("[XPM64] applied: server: line-of-sight cache keeps idle entries longer (xpm64_qc_keep)\n");
+    return 1;
+}
+// Threat danger checks. Each SelectMoreDangerousThreat comparison (see above; ~1.2 million a second at
+// 126 v 126) asks SurvivorIntention::IsImmediatelyDangerousTo(subject, threat) (server+0x3a1ba0, 13 call sites)
+// and ::IsDangerousTo(subject, threat) (server+0x3a0260, 9 call sites) for BOTH threats, so every threat in a
+// bot's list is re-evaluated dozens of times inside one update, each evaluation doing line-of-sight lookups.
+// Both are thiscall(subject, threat) -> bool, ret 8. All call sites now go through a per-tick memo keyed by
+// (intention, subject, threat): the first question in a tick runs the game's code, repeats return the same
+// answer. Behaviour is unchanged within a tick. xpm64_danger_memo 0 = stock.
+static ConVar xpm64_danger_memo("xpm64_danger_memo", "1", 0, "Survivor bots reuse 'is this threat dangerous' answers within a tick (1 = on, 0 = stock)");
+struct DangerEntry { void *self, *subject, *threat; int tick; bool r; };
+static DangerEntry g_dg[2][16384];
+static inline bool danger_memo(int which, uint32_t rva, void *self, void *subject, void *threat) {
+    typedef bool(__thiscall *Dg_t)(void *, void *, void *);
+    Dg_t org = (Dg_t)(g_server_base + rva);
+    CGlobalVars *gv = server_globals();
+    if (!gv || !xpm64_danger_memo.GetBool()) return org(self, subject, threat);
+    uint32_t h = (uint32_t)((uintptr_t)self >> 4) * 2654435761u ^ (uint32_t)((uintptr_t)threat >> 4) * 40503u ^ (uint32_t)((uintptr_t)subject >> 6);
+    DangerEntry &e = g_dg[which][(h ^ (h >> 15)) & 16383];
+    int tick = gv->tickcount;
+    if (e.tick == tick && e.self == self && e.subject == subject && e.threat == threat) { g_dg_hit++; return e.r; }
+    bool r = org(self, subject, threat);
+    e.self = self; e.subject = subject; e.threat = threat; e.tick = tick; e.r = r; g_dg_miss++;
+    return r;
+}
+static bool __fastcall danger_imm_hook(void *self, void *edx, void *subject, void *threat) { return danger_memo(0, 0x3a1ba0, self, subject, threat); }
+static bool __fastcall danger_hook(void *self, void *edx, void *subject, void *threat) { return danger_memo(1, 0x3a0260, self, subject, threat); }
+static int apply_danger_memo(void) {
+    static bool done; if (done) return 0; done = true;
+    auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
+    static const uint8_t r8[3] = {0xC2, 0x08, 0x00};
+    if (base[0x3a1ba0] != 0x55 || base[0x3a0260] != 0x55 || memcmp(base + 0x3a1bee, r8, 3) || memcmp(base + 0x3a0508, r8, 3)) {
+        Msg("[XPM64] BYTE MISMATCH, skipped: threat danger memo\n"); return 0;
+    }
+    int n = redirect_all_calls(0x3a1ba0, (void *)&danger_imm_hook, 13, "threat 'immediately dangerous' answers reused per tick (xpm64_danger_memo)");
+    n += redirect_all_calls(0x3a0260, (void *)&danger_hook, 9, "threat 'dangerous' answers reused per tick (xpm64_danger_memo)");
+    return n;
+}
+static int apply_p4_throttles(void) {
+    static bool done; if (done) return 0;
+    auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
+    int n = 0;
+    // the frame hook (qc_update_timed at server+0xef650) must be in place to drain the queue
+    static const uint8_t u1[5] = {0xE8, 0xF7, 0xCE, 0xFF, 0xFF}, c1[5] = {0xE8, 0xC5, 0xFD, 0xFF, 0xFF};
+    bool frameHook = *(int32_t *)(base + 0xef651) == (int32_t)((uint8_t *)&qc_update_timed - (base + 0xef655));
+    // caller must clear both pending-area fields right after the call: xor eax,eax; mov [esi+3114h],eax
+    static const uint8_t after[8] = {0x33, 0xC0, 0x89, 0x86, 0x14, 0x31, 0x00, 0x00};
+    if (frameHook && !memcmp(base + 0x338949, after, 8) && redirect_call5(base + 0x338944, u1, (void *)&uas_hook)) {
+        g_uas_ready = true; n++;
+        Msg("[XPM64] applied: server: survivor active-area refreshes queued (xpm64_activeset_per_tick)\n");
+    } else Msg("[XPM64] BYTE MISMATCH, skipped: active-area refresh queue\n");
+    if (redirect_call5(base + 0x3638a6, c1, (void *)&chg_hook)) {
+        n++; Msg("[XPM64] applied: server: Charger target scan every N ticks (xpm64_charge_scan_ticks)\n");
+    } else Msg("[XPM64] BYTE MISMATCH, skipped: Charger target scan throttle\n");
+    done = true;
+    return n;
+}
 int xpm64_apply_all(CreateInterfaceFn engineFactory) {
     int ok = 0;
     ok += apply_tickrate();
@@ -950,6 +1360,14 @@ int xpm64_apply_all(CreateInterfaceFn engineFactory) {
     ok += apply_bonecache_lock();
     ok += apply_bonecache_budget();
     ok += apply_querycache_defer();
+    ok += apply_p4_throttles();
+    ok += apply_ded_sleep();
+    ok += apply_scriptvalue_cache();
+    ok += apply_teamvis_cache();
+    ok += apply_friend_los();
+    ok += apply_threat_sort();
+    ok += apply_qc_keep();
+    ok += apply_danger_memo();
     ok += apply_vision_scan();
     ok += apply_halfrate_hooks();
     ok += apply_ai_stagger();
@@ -1309,12 +1727,47 @@ void xpm64_game_frame(void) {
     }
 }
 
+// IVEngineServer::GetPlayerUserId (engine+0x131fd0) walks the whole client list comparing each client's edict
+// (client+0x1D754) and returns its user id (client+0x38). Every client struct is ~120 KB, so each step is a
+// cache miss; with 252 clients one call costs ~250 of them, and the game and SourceMod call it per player per
+// frame (CBasePlayer::GetUserID, plugin natives): ~5 % of the frame at 126 v 126. A client in slot i owns edict
+// i+1, so check that one slot first and fall back to the original walk if it does not match.
+typedef int(__fastcall *GetPlayerUserId_t)(void *, void *, const edict_t *);
+static GetPlayerUserId_t g_gpuid_org;
+static uint8_t *g_engine_base;
+static int __fastcall gpuid_hook(void *self, void *edx, const edict_t *e) {
+    if (e && g_xedicts && *(int *)(g_engine_base + 0x64555c) >= 2) {
+        int i = (int)(e - g_xedicts) - 1;
+        if (i >= 0 && i < *(int *)(g_engine_base + 0x645678)) {
+            uint8_t *c = (*(uint8_t ***)(g_engine_base + 0x64566c))[i];
+            if (c && *(const edict_t **)(c + 0x1D754) == e) return *(int *)(c + 0x38);
+        }
+    }
+    return g_gpuid_org(self, edx, e);
+}
+static void apply_userid_fastpath(void) {
+    if (g_gpuid_org || !g_xeng) return;
+    auto base = (uint8_t *)GetModuleHandleA("engine.dll"); if (!base) return;
+    uint8_t *fn = base + 0x131fd0;
+    static const uint8_t head[5] = {0x55, 0x8B, 0xEC, 0x83, 0x3D}, cmpEd[6] = {0x39, 0xB1, 0x54, 0xD7, 0x01, 0x00}, ld[3] = {0x8B, 0x41, 0x38};
+    bool ok = !memcmp(fn, head, 5) && *(uint32_t *)(fn + 5) == (uint32_t)(uintptr_t)(base + 0x64555c)
+        && *(uint32_t *)(fn + 0x17) == (uint32_t)(uintptr_t)(base + 0x645678)
+        && *(uint32_t *)(fn + 0x23) == (uint32_t)(uintptr_t)(base + 0x64566c)
+        && !memcmp(fn + 0x33, cmpEd, 6) && !memcmp(fn + 0x49, ld, 3);
+    void **vt = *(void ***)g_xeng; int slot = -1;
+    for (int i = 0; ok && i < 80; i++) if (vt[i] == (void *)fn) { slot = i; break; }
+    if (!ok || slot < 0) { Msg("[XPM64] BYTE MISMATCH, skipped: GetPlayerUserId fast path\n"); return; }
+    g_engine_base = base;
+    hook_vslot(&vt[slot], (void *)&gpuid_hook, (void **)&g_gpuid_org);
+    Msg("[XPM64] applied: engine: GetPlayerUserId checks the edict's own client slot first (vtable slot %d)\n", slot);
+}
 void xpm64_set_interfaces(CreateInterfaceFn engineFactory, CreateInterfaceFn gameFactory) {
     g_xpim = (IPlayerInfoManager *)gameFactory(INTERFACEVERSION_PLAYERINFOMANAGER, NULL);
     hook_createvm(gameFactory);
     apply_vision_skip_teammates(gameFactory);
     g_xtools = (IServerTools *)gameFactory(VSERVERTOOLS_INTERFACE_VERSION, NULL);
     g_xeng = (IVEngineServer *)engineFactory(INTERFACEVERSION_VENGINESERVER, NULL);
+    apply_userid_fastpath();
     g_xcvar = (ICvar *)engineFactory(CVAR_INTERFACE_VERSION, NULL);
     g_xhelpers = (IServerPluginHelpers *)engineFactory(INTERFACEVERSION_ISERVERPLUGINHELPERS, NULL);
 }

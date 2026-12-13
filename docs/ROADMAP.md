@@ -35,8 +35,8 @@ second, lowest sample 57.4, about 150 special-infected kills a minute, no crashe
 Fill to 255 with real bots and humans, keep 60 fps. Needs Phase 3's per-tick budget, more entity headroom,
 and real-client testing at scale.
 
-Where it stands: 126 v 126 survival (252 bots) fills and runs without a crash at about 30 of 60 ticks per
-second (33 with the bot-update throttle). 64 v 64 still holds 60.
+Where it stands: 126 v 126 survival (252 bots) fills and runs without a crash at a median of 39 of 60 ticks per
+second (it was 29 before the second round of fixes below). 64 v 64 still holds 60.
 
 Done so far:
 - Entity headroom: with 126 survivors every bot carried a medkit and pills, and the server ran out of
@@ -46,12 +46,32 @@ Done so far:
 - Bone cache budget raised from 128 KB to 32 MB. The small shared pool could evict a cache one thread had
   just built while another thread was using it.
 - Line-of-sight cache limit raised to 262k entries (it was full at 252 bots).
-- Multi-core line of sight (`xpm64_qc_defer`, off by default): cache misses are computed by the worker
-  threads instead of the main thread. It removes about 6 ms of traces per frame from the main thread but
-  the net gain is only 1-2 ticks per second, so it stays opt-in.
+- Multi-core line of sight (`xpm64_qc_defer`, now on by default at 3): cache misses are computed by the
+  worker threads instead of the main thread. Measured by switching it on and off inside one running game,
+  it is worth 3-4 ticks per second.
 
-What limits it: about 84% of each frame is the bot-by-bot simulation loop, which runs on one thread and is
-not thread-safe. Reaching 60 at 252 bots needs that loop made cheaper per bot or restructured, which is the open problem.
+Second round, each measured the same way (one setting flipped back and forth in a running 126 v 126 game):
+- Nav-area bookkeeping is queued and spread across ticks instead of run for every player every tick
+  (`xpm64_activeset_per_tick`): about +5 ticks per second.
+- Director script values are looked up once per tick instead of about 16,000 times a second
+  (`xpm64_scriptvalue_cache`): about +5.
+- Bots reuse a teammate line-of-sight answer for about a second (`xpm64_friend_los_ms`): about +5.
+- "Can the other team see this player" is reused for half a second (`xpm64_teamvis_cache_ms`): about +2.5.
+- Line-of-sight cache entries are kept four times longer before being thrown away and rebuilt
+  (`xpm64_qc_keep`), and the cache defaults to 262k entries: about +1.5.
+- Danger checks are remembered within a tick (`xpm64_danger_memo`): about +1.
+- Player user-id lookups go straight to the player's own slot instead of walking the client list.
+
+The gains overlap, so they do not add up: the whole round moved the median from 29 to 39. Every setting has
+a stock value that turns it off.
+
+Tried and left at stock because it did not pay off: throttling the Charger's target scan, skipping the
+main-loop sleep, checking teammate sightings less often, and ranking threats less often.
+
+What limits it: the rest of the frame is the bot-by-bot simulation loop, which runs on one thread and is
+not thread-safe. No single remaining item is worth more than a few percent, so reaching 60 at 252 bots
+needs that loop restructured, which is the open problem. One 21-second freeze was seen once in a 20-minute
+run and has not been reproduced; its cause is unknown.
 
 ## Phase 5 - Versus beyond 32 per team ⬜
 The team-swap code between versus rounds still collects each team into 32-entry lists. Survival and co-op
