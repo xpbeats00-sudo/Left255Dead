@@ -20,7 +20,7 @@ public Plugin myinfo = {
 #define TEAM_SURVIVOR 2
 #define NAV_SPAWN_RESCUE_VEHICLE 0x8000
 
-ConVar g_cvStuckSI, g_cvSurvDelay, g_cvEnable, g_cvLeaders, g_cvAhead, g_cvStall, g_cvNudge, g_cvHumansDisable, g_cvDebug;
+ConVar g_cvHealItemsTeam, g_cvStuckSI, g_cvSurvDelay, g_cvEnable, g_cvLeaders, g_cvAhead, g_cvStall, g_cvNudge, g_cvHumansDisable, g_cvDebug;
 ArrayList g_route;          // waypoints: float[4] {x, y, z, flow}
 float g_endPos[3]; bool g_haveEnd;
 float g_bestFlow, g_lastProgress;
@@ -72,6 +72,29 @@ public void OnPluginStart() {
     CreateTimer(1.0, Timer_Tick, _, TIMER_REPEAT);
     g_cvStuckSI = CreateConVar("xpm_autopilot_stuck_si", "20.0", "Remove a special infected bot that has not moved 64 units for this many seconds and is not holding a survivor (0 = never). The Director spawns a replacement.");
     CreateTimer(2.0, Timer_StuckSI, _, TIMER_REPEAT);
+    g_cvHealItemsTeam = CreateConVar("xpm_autopilot_bot_heal_items_team", "64", "When the survivor team is larger than this, survivor BOTS carry no medkit/defib/ammo pack (slot 3) or pills/adrenaline (slot 4). Saves ~2 edicts per bot (0 = never strip)");
+    CreateTimer(2.0, Timer_HealItems, _, TIMER_REPEAT);
+}
+
+// ---- Edict budget at 126 v 126 ---------------------------------------------------------------------------
+// 2048 edicts is a hard engine limit. At 252 bots a census showed 1956 used: 248 players + 248 viewmodels
+// (bots need viewmodel 0 to fire), ~380 infected claws/abilities, ~500 map entities, and 254 healing items
+// carried by survivor bots. The game crashed with "ED_Alloc: no free edicts". Above the team-size threshold,
+// survivor bots go without healing items; humans keep theirs.
+Action Timer_HealItems(Handle t) {
+    int limit = g_cvHealItemsTeam.IntValue;
+    if (limit <= 0) return Plugin_Continue;
+    int surv = 0;
+    for (int c = 1; c <= MaxClients; c++) if (IsClientInGame(c) && GetClientTeam(c) == TEAM_SURVIVOR) surv++;
+    if (surv <= limit) return Plugin_Continue;
+    for (int c = 1; c <= MaxClients; c++) {
+        if (!IsClientInGame(c) || !IsFakeClient(c) || GetClientTeam(c) != TEAM_SURVIVOR) continue;
+        for (int slot = 3; slot <= 4; slot++) {
+            int w = GetPlayerWeaponSlot(c, slot);
+            if (w > MaxClients && IsValidEntity(w)) { RemovePlayerItem(c, w); RemoveEntity(w); }
+        }
+    }
+    return Plugin_Continue;
 }
 
 // ---- Stuck special infected ---------------------------------------------------------------------------

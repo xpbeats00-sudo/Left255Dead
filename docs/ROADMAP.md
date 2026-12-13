@@ -35,6 +35,24 @@ second, lowest sample 57.4, about 150 special-infected kills a minute, no crashe
 Fill to 255 with real bots and humans, keep 60 fps. Needs Phase 3's per-tick budget, more entity headroom,
 and real-client testing at scale.
 
+Where it stands: 126 v 126 survival (252 bots) fills and runs without a crash at about 30 of 60 ticks per
+second (33 with the bot-update throttle). 64 v 64 still holds 60.
+
+Done so far:
+- Entity headroom: with 126 survivors every bot carried a medkit and pills, and the server ran out of
+  entities. Above 64 survivors the autopilot now removes those two items from bots (humans keep theirs),
+  leaving about 275 free entities.
+- Vision: bots no longer run line-of-sight checks against their own teammates.
+- Bone cache budget raised from 128 KB to 32 MB. The small shared pool could evict a cache one thread had
+  just built while another thread was using it.
+- Line-of-sight cache limit raised to 262k entries (it was full at 252 bots).
+- Multi-core line of sight (`xpm64_qc_defer`, off by default): cache misses are computed by the worker
+  threads instead of the main thread. It removes about 6 ms of traces per frame from the main thread but
+  the net gain is only 1-2 ticks per second, so it stays opt-in.
+
+What limits it: about 84% of each frame is the bot-by-bot simulation loop, which runs on one thread and is
+not thread-safe. Reaching 60 at 252 bots needs that loop made cheaper per bot or restructured, which is the open problem.
+
 ## Phase 5 - Versus beyond 32 per team ⬜
 The team-swap code between versus rounds still collects each team into 32-entry lists. Survival and co-op
 aren't affected.

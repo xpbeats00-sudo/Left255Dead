@@ -367,7 +367,7 @@ static int apply_movement_cache_guard(void) {
 //   InvalidateQueryCache  server+0x1aefd4  mov eax,s_QCache   / +0x1aefd9 mov ecx,1024
 //   FindOrAllocateCacheEntry (replacement)  server+0x1af386  add esi,s_QCache  / +0x1af394 mov [s_nReplaceCtr],1023
 // After patching, the game's own InvalidateQueryCache() is called once so every entry comes from the new array.
-// Size: -xpm_querycache N (1024..65536, default 16384; 1024 = leave the game's cache alone).
+// Size: -xpm_querycache N (1024..262144, default 16384; 1024 = leave the game's cache alone).
 static uint8_t *g_qcache;
 static int apply_querycache_size(void) {
     auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
@@ -376,7 +376,7 @@ static int apply_querycache_size(void) {
     const char *cl = GetCommandLineA(); const char *p = cl ? strstr(cl, "-xpm_querycache ") : NULL;
     if (p) n = atoi(p + 16);
     if (n <= 1024) { Msg("[XPM64] query cache left at 1024 entries\n"); return 0; }
-    if (n > 65536) n = 65536;
+    if (n > 262144) n = 262144;
     uint8_t *inv = base + 0x1aefd4, *rep = base + 0x1af386, *ctr = base + 0x1af394;
     const uint32_t oldArr = (uint32_t)(uintptr_t)(base + 0x804200), ctrVar = (uint32_t)(uintptr_t)(base + 0x78ad88);
     bool ok = inv[0] == 0xB8 && *(uint32_t *)(inv + 1) == oldArr &&
@@ -393,13 +393,13 @@ static int apply_querycache_size(void) {
         eh[0] = eh[1] = eh[2] = 0xFFFFFFFF;
     }
     // Hash chains. 2048 chains for 16k entries means ~8-node chain walks on 1.5M lookups/s. Widen the chain
-    // table as well: -xpm_qchains N (power of two, 2048..65536, default 16384; 2048 = unchanged). Every use of
+    // table as well: -xpm_qchains N (power of two, 2048..262144, default 16384; 2048 = unchanged). Every use of
     // the chain heads (server+0x81e200) and of QUERYCACHE_HASH_SIZE lies in the query-cache functions:
     struct imm_site { uint32_t rva; uint32_t expect; uint32_t value; };
     int chains = 16384;
     const char *pc = cl ? strstr(cl, "-xpm_qchains ") : NULL;
     if (pc) chains = atoi(pc + 13);
-    if (chains < 2048 || chains > 65536 || (chains & (chains - 1))) chains = 2048;
+    if (chains < 2048 || chains > 262144 || (chains & (chains - 1))) chains = 2048;
     uint8_t *heads = NULL;
     if (chains > 2048) {
         heads = (uint8_t *)VirtualAlloc(NULL, 4 * chains, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -751,6 +751,191 @@ static int apply_think_ratelimit(void) {
     return 1;
 }
 
+// NextBot vision scan: IVision::UpdateRecognizedSet runs ForEachActor(CollectVisible), which calls
+// IVision::IsAbleToSee(actor, USE_FOV) for EVERY living actor, teammates included. At 126 v 126 that is ~250
+// candidates per bot per scan, half of them teammates; each costs range/fog/FOV checks and a line-of-sight
+// trace. Nothing uses teammates from the recognized set: survivor threat tracking keeps only IsEnemy() actors,
+// the "lots of infected" warning counts aroused NextBots, the one GetClosestRecognized(TEAM_SURVIVOR) use is
+// commented out. Teammate checks elsewhere (heal, rescue, stay close) call IsAbleToSee with DISREGARD_FOV, and
+// every other USE_FOV caller targets an enemy (Witch, Hunter, common infected vision -> survivors). So:
+// IsAbleToSee(player on my team, USE_FOV) returns false. IVision::IsAbleToSee(CBaseEntity*, FieldOfViewCheckType,
+// Vector*) = server+0x4b02d0 (thiscall, ret 0Ch); vision vtable +0xAC = GetBot(), INextBot vtable +0xB0 =
+// GetEntity(). Prologue "push ebp; mov ebp,esp; sub esp,1Ch" (6 bytes, no relative operands) moves to a
+// trampoline. xpm64_vision_skip_teammates 0 turns it off at runtime.
+typedef bool(__thiscall *IsAbleToSee_t)(void *, void *, int, void *);
+typedef void *(__thiscall *VGetter_t)(void *);
+static IsAbleToSee_t g_ias_tramp;
+static ConVar xpm64_vision_skip_teammates("xpm64_vision_skip_teammates", "1", 0, "NextBot vision scan skips line-of-sight checks to players on the bot's own team (1 = on)");
+static int entity_player_team(void *ent) {
+    if (!ent || !g_xedicts || !g_vm_pim) return -1;
+    edict_t *e = *(edict_t **)((uint8_t *)ent + 0x28);
+    if (!e) return -1;
+    CGlobalVars *gv = g_vm_pim->GetGlobalVars();
+    int idx = (int)(e - g_xedicts);
+    if (!gv || idx < 1 || idx > gv->maxClients) return -1;
+    IPlayerInfo *pi = g_vm_pim->GetPlayerInfo(e);
+    return pi ? pi->GetTeamIndex() : -1;
+}
+static bool __fastcall ias_hook(void *vision, void * /*edx*/, void *subject, int checkFOV, void *spot) {
+    if (checkFOV == 0 && subject && xpm64_vision_skip_teammates.GetInt()) {
+        int ts = entity_player_team(subject);
+        if (ts >= 2) {
+            void *bot = ((VGetter_t)(*(void ***)vision)[0xAC / 4])(vision);
+            void *me = bot ? ((VGetter_t)(*(void ***)bot)[0xB0 / 4])(bot) : NULL;
+            if (me && me != subject && entity_player_team(me) == ts) return false;
+        }
+    }
+    return g_ias_tramp(vision, subject, checkFOV, spot);
+}
+static int apply_vision_skip_teammates(CreateInterfaceFn gameFactory) {
+    if (g_ias_tramp) return 0;
+    auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
+    if (!g_vm_pim) g_vm_pim = (IPlayerInfoManager *)gameFactory(INTERFACEVERSION_PLAYERINFOMANAGER, NULL);
+    uint8_t *fn = base + 0x4b02d0;
+    static const uint8_t pro[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x1C};
+    // the VPROF label "IVision::IsAbleToSee" is pushed at +0x20 (push imm32 at +0x21)
+    if (memcmp(fn, pro, 6) || fn[0x20] != 0x68 || memcmp((const char *)(uintptr_t)*(uint32_t *)(fn + 0x21), "IVision::IsAbleToSee", 20)) {
+        Msg("[XPM64] BYTE MISMATCH, skipped: vision teammate skip\n"); return 0;
+    }
+    auto tr = (uint8_t *)VirtualAlloc(NULL, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tr) return 0;
+    memcpy(tr, pro, 6);
+    tr[6] = 0xE9; *(int32_t *)(tr + 7) = (int32_t)((fn + 6) - (tr + 11));
+    FlushInstructionCache(GetCurrentProcess(), tr, 32);
+    g_ias_tramp = (IsAbleToSee_t)tr;
+    DWORD old; if (!VirtualProtect(fn, 6, PAGE_EXECUTE_READWRITE, &old)) return 0;
+    fn[0] = 0xE9; *(int32_t *)(fn + 1) = (int32_t)((uint8_t *)&ias_hook - (fn + 5));
+    fn[5] = 0x90;
+    VirtualProtect(fn, 6, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), fn, 6);
+    Msg("[XPM64] applied: server: NextBot vision scan skips teammates (xpm64_vision_skip_teammates)\n");
+    return 1;
+}
+// Multi-core line of sight ("stale while revalidate"). FindOrAllocateCacheEntry (server+0x1af330) runs the trace
+// on the MAIN thread whenever a lookup finds no entry or one older than its minimum update interval
+// (call IssueQuery at server+0x1af409; measured at 126 v 126: ~16 % of the frame). The game already re-runs
+// cache entries on the thread pool once per frame (UpdateQueryCache -> ParallelProcess): every entry that was
+// used since its last update and is older than its interval. So instead of tracing on the main thread:
+//   expired entry -> return the old answer, leave the timestamp; the caller marks it used, and the next parallel
+//                    update refreshes it (answers are at most one tick older than the interval already allows)
+//   new entry     -> answer "not visible" for now, timestamp far in the past; computed by the next parallel update
+//                    (a bot notices a brand-new enemy one vision scan later)
+// The key copy (call server+0x1aea10 at server+0x1af3de, new-entry path only) is wrapped to mark new entries.
+// The only caller of FindOrAllocateCacheEntry is IsLineOfSightBetweenTwoEntitiesClear, which sets
+// m_bUsedSinceUpdated (+0x64). Entry: +0x60 m_flLastUpdateTime, +0x66 m_bResult.
+// xpm64_qc_defer: 0 = off (game behaviour, DEFAULT), 1 = expired and new entries (new = "not visible"), 2 = expired
+// only, 3 = like 1 but new = "visible" until computed.
+// Measured 2026-12-12 at 126 v 126 (262k cache): main-thread traces cost 6.15 ms of a ~34 ms frame and all move to
+// the pool for +0.7 ms, but the rest of the frame gets ~3.4 ms slower. Mode 1: 29.2 ticks/s and bots hit a third
+// less (callers re-ask ~10x per tick on "not visible"). Mode 3: 31.5 ticks/s, hits unchanged. Mode 0: ~30.3.
+// Gain is within noise, so it stays opt-in.
+typedef void(__thiscall *QcIssue_t)(void *);
+typedef void *(__thiscall *QcKeyCopy_t)(void *, void *);
+static QcIssue_t g_qc_issue_org;
+static QcKeyCopy_t g_qc_keycopy_org;
+static ConVar xpm64_qc_defer("xpm64_qc_defer", "0", 0, "Line-of-sight cache misses are computed by the thread pool instead of the main thread: 0 off (default), 1 expired+new (new = not visible until computed), 2 expired only, 3 expired+new (new = visible until computed)");
+static unsigned g_qc_n_new, g_qc_n_stale, g_qc_n_sync, g_qc_n_first, g_qc_n_first_short, g_qc_n_rep_same, g_qc_n_rep_later;
+static const float QC_NEW_STAMP = -1.0e30f;
+static double g_qc_upd_ms; static unsigned g_qc_upd_calls; static double g_qc_upd_max_ms; static LONGLONG g_qc_sync_ticks; static unsigned g_qc_sync_last;
+// diagnostics: who repeats a deferred lookup (first return address outside the query-cache code)
+static struct { uintptr_t rva; unsigned n; } g_qc_callers[2][24];
+static void qc_note_caller(int which) {
+    void *fr[12]; USHORT n = CaptureStackBackTrace(1, 12, fr, NULL);
+    uintptr_t base = (uintptr_t)g_server_base;
+    for (USHORT i = 0; i < n; i++) {
+        uintptr_t rva = (uintptr_t)fr[i] - base;
+        if (rva >= 0x700000 || (rva >= 0x1ae000 && rva < 0x1b0000)) continue;   // outside server.dll code or cache code
+        for (auto &c : g_qc_callers[which]) { if (c.rva == rva) { c.n++; return; } if (!c.rva) { c.rva = rva; c.n = 1; return; } }
+        return;
+    }
+}
+static void *__fastcall qc_keycopy_hook(void *dstKey, void * /*edx*/, void *srcKey) {
+    void *r = g_qc_keycopy_org(dstKey, srcKey);
+    *(float *)((uint8_t *)dstKey - 8 + 0x60) = QC_NEW_STAMP;
+    return r;
+}
+static void __fastcall qc_issue_hook(void *entry, void * /*edx*/) {
+    uint8_t *e = (uint8_t *)entry;
+    int mode = xpm64_qc_defer.GetInt();
+    bool isNew = *(float *)(e + 0x60) == QC_NEW_STAMP;   // mode 1 also treats the tick-stamped values (< -0.5e30) as new
+    if ((mode == 1 || mode == 3) && (isNew || *(float *)(e + 0x60) < -0.5e30f)) {   // 3 = new pairs answer "visible" until computed
+        // diagnostics: stamp encodes the tick of the first deferred lookup
+        CGlobalVars *gv = g_vm_pim ? g_vm_pim->GetGlobalVars() : NULL;
+        float tickStamp = -(2.0e30f + (float)((gv ? gv->tickcount : 0) & 0xFFF) * 1.0e26f);
+        float cur = *(float *)(e + 0x60);
+        if (cur == QC_NEW_STAMP) { g_qc_n_first++; if ((g_qc_n_first & 63) == 0) qc_note_caller(0); if (*(float *)(e + 0x5C) < 0.5f) g_qc_n_first_short++; *(float *)(e + 0x60) = tickStamp; e[0x66] = (mode == 3) ? 1 : 0; }
+        else if (cur == tickStamp) { g_qc_n_rep_same++; if ((g_qc_n_rep_same & 63) == 0) qc_note_caller(1); }
+        else g_qc_n_rep_later++;
+        g_qc_n_new++; return;
+    }
+    if (mode != 0 && !isNew) { g_qc_n_stale++; return; }
+    g_qc_n_sync++;
+    LARGE_INTEGER qa, qb; QueryPerformanceCounter(&qa);
+    g_qc_issue_org(entry);
+    QueryPerformanceCounter(&qb); g_qc_sync_ticks += qb.QuadPart - qa.QuadPart;
+}
+CON_COMMAND(xpm64_qcstats, "Line-of-sight cache: traces deferred to the thread pool vs run on the main thread") {
+    Msg("[XPM64] QCDEFER new=%u stale=%u main_thread=%u | first=%u (interval<0.5: %u) repeat_same_tick=%u repeat_later_tick=%u\n", g_qc_n_new, g_qc_n_stale, g_qc_n_sync, g_qc_n_first, g_qc_n_first_short, g_qc_n_rep_same, g_qc_n_rep_later);
+    Msg("[XPM64] QCUPDATE calls=%u avg_ms=%.2f max_ms=%.1f\n", g_qc_upd_calls, g_qc_upd_calls ? g_qc_upd_ms / g_qc_upd_calls : 0.0, g_qc_upd_max_ms);
+    { LARGE_INTEGER fq; QueryPerformanceFrequency(&fq); double ms = (double)g_qc_sync_ticks * 1000.0 / (double)fq.QuadPart; unsigned n = g_qc_n_sync - g_qc_sync_last;
+      Msg("[XPM64] QCMAIN traces=%u total_ms=%.1f per_frame_ms=%.2f avg_us=%.2f\n", n, ms, g_qc_upd_calls ? ms / g_qc_upd_calls : 0.0, n ? ms * 1000.0 / n : 0.0); g_qc_sync_ticks = 0; g_qc_sync_last = g_qc_n_sync; }
+    g_qc_upd_ms = 0; g_qc_upd_calls = 0; g_qc_upd_max_ms = 0;
+    for (int w = 0; w < 2; w++) for (auto &c : g_qc_callers[w]) if (c.rva) Msg("[XPM64] QCCALLER %s server+0x%x %u\n", w ? "repeat" : "first", (unsigned)c.rva, c.n);
+}
+// diagnostics: wall time the main thread spends in UpdateQueryCache (it waits for the thread pool)
+static void __cdecl qc_update_timed(void) {
+    LARGE_INTEGER a, b, fq; QueryPerformanceCounter(&a);
+    ((void(__cdecl *)(void))(g_server_base + 0x1af850))();
+    QueryPerformanceCounter(&b); QueryPerformanceFrequency(&fq);
+    double ms = (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)fq.QuadPart;
+    g_qc_upd_ms += ms; g_qc_upd_calls++; if (ms > g_qc_upd_max_ms) g_qc_upd_max_ms = ms;
+}
+static int apply_querycache_defer(void) {
+    if (g_qc_issue_org) return 0;
+    auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
+    uint8_t *c1 = base + 0x1af3de, *c2 = base + 0x1af409;
+    static const uint8_t b1[5] = {0xE8, 0x2D, 0xF6, 0xFF, 0xFF}, b2[5] = {0xE8, 0xF2, 0xFB, 0xFF, 0xFF};
+    // also require: caller sets used (+0x64) and reads the result (+0x66) right after the lookup
+    static const uint8_t b3[6] = {0x88, 0x58, 0x64, 0x8A, 0x40, 0x66};
+    if (memcmp(c1, b1, 5) || memcmp(c2, b2, 5) || memcmp(base + 0x1af651, b3, 6)) {
+        Msg("[XPM64] BYTE MISMATCH, skipped: line-of-sight deferral\n"); return 0;
+    }
+    g_qc_keycopy_org = (QcKeyCopy_t)(base + 0x1aea10);
+    g_qc_issue_org = (QcIssue_t)(base + 0x1af000);
+    { uint8_t *u = base + 0xef650; static const uint8_t bu[5] = {0xE8, 0xFB, 0x01, 0x0C, 0x00};
+      if (!memcmp(u, bu, 5)) { DWORD o; VirtualProtect(u, 5, PAGE_EXECUTE_READWRITE, &o); *(int32_t *)(u + 1) = (int32_t)((uint8_t *)&qc_update_timed - (u + 5)); VirtualProtect(u, 5, o, &o); FlushInstructionCache(GetCurrentProcess(), u, 5); } }
+    DWORD old; if (!VirtualProtect(c1, 0x30, PAGE_EXECUTE_READWRITE, &old)) return 0;
+    *(int32_t *)(c1 + 1) = (int32_t)((uint8_t *)&qc_keycopy_hook - (c1 + 5));
+    *(int32_t *)(c2 + 1) = (int32_t)((uint8_t *)&qc_issue_hook - (c2 + 5));
+    VirtualProtect(c1, 0x30, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), c1, 0x30);
+    Msg("[XPM64] applied: server: line-of-sight cache misses run on the thread pool (xpm64_qc_defer)\n");
+    return 1;
+}
+// Bone cache budget. All bone caches live in one CDataManager (g_StudioBoneCache, server+0x8811c8) with a
+// 128 KB target size and LRU eviction: room for ~30 caches, while a 126 v 126 game has ~400 animating
+// entities. On the main thread that only means constant re-creation. With traces on the thread pool it is a
+// crash: creating a cache on one thread evicts (frees) the cache another thread just created or is reading
+// (found 2026-12-12: worker -> TraceRay -> hitbox test -> ReadCachedBonePointers(this = NULL)). Raise the target
+// so nothing is evicted while entities live; a cache is still destroyed with its entity (~4-6 KB each).
+// m_targetMemorySize is the first member after the vtable (+4). "-xpm_bonecache_kb N" overrides (default 32768).
+static int apply_bonecache_budget(void) {
+    auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
+    uint32_t *target = (uint32_t *)(base + 0x8811c8 + 4);
+    // Studio_CreateBoneCache (server+0x4d12c0) must load this object: mov ecx,offset g_StudioBoneCache at +0x44
+    if (base[0x4d1304] != 0xB9 || *(uint32_t *)(base + 0x4d1305) != (uint32_t)(uintptr_t)(base + 0x8811c8)) {
+        Msg("[XPM64] BYTE MISMATCH, skipped: bone cache budget\n"); return 0;
+    }
+    uint32_t kb = 32768;
+    const char *cl = GetCommandLineA(); const char *p = cl ? strstr(cl, "-xpm_bonecache_kb ") : NULL;
+    if (p) kb = (uint32_t)atoi(p + 18);
+    if (kb < 128 || kb > 1048576) kb = 32768;
+    if (*target == kb * 1024u) return 0;
+    if (*target != 128 * 1024u) { Msg("[XPM64] bone cache budget is %u, not 128 KB: left alone\n", *target); return 0; }
+    *target = kb * 1024u;
+    Msg("[XPM64] applied: server: bone cache budget %u KB (was 128 KB; no eviction under parallel traces)\n", kb);
+    return 1;
+}
 int xpm64_apply_all(CreateInterfaceFn engineFactory) {
     int ok = 0;
     ok += apply_tickrate();
@@ -763,6 +948,8 @@ int xpm64_apply_all(CreateInterfaceFn engineFactory) {
     ok += apply_querycache_size();
     ok += apply_querycache_serial();
     ok += apply_bonecache_lock();
+    ok += apply_bonecache_budget();
+    ok += apply_querycache_defer();
     ok += apply_vision_scan();
     ok += apply_halfrate_hooks();
     ok += apply_ai_stagger();
@@ -1125,6 +1312,7 @@ void xpm64_game_frame(void) {
 void xpm64_set_interfaces(CreateInterfaceFn engineFactory, CreateInterfaceFn gameFactory) {
     g_xpim = (IPlayerInfoManager *)gameFactory(INTERFACEVERSION_PLAYERINFOMANAGER, NULL);
     hook_createvm(gameFactory);
+    apply_vision_skip_teammates(gameFactory);
     g_xtools = (IServerTools *)gameFactory(VSERVERTOOLS_INTERFACE_VERSION, NULL);
     g_xeng = (IVEngineServer *)engineFactory(INTERFACEVERSION_VENGINESERVER, NULL);
     g_xcvar = (ICvar *)engineFactory(CVAR_INTERFACE_VERSION, NULL);
