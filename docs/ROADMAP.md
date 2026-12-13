@@ -35,8 +35,8 @@ second, lowest sample 57.4, about 150 special-infected kills a minute, no crashe
 Fill to 255 with real bots and humans, keep 60 fps. Needs Phase 3's per-tick budget, more entity headroom,
 and real-client testing at scale.
 
-Where it stands: 126 v 126 survival (252 bots) fills and runs without a crash at a median of 39 of 60 ticks per
-second (it was 29 before the second round of fixes below). 64 v 64 still holds 60.
+Where it stands: 126 v 126 survival (252 bots) fills and runs without a crash at a median of 50 of 60 ticks per
+second over a 20-minute game (29 before the second round of fixes below, 39 before the third). 64 v 64 still holds 60.
 
 Done so far:
 - Entity headroom: with 126 survivors every bot carried a medkit and pills, and the server ran out of
@@ -68,10 +68,27 @@ a stock value that turns it off.
 Tried and left at stock because it did not pay off: throttling the Charger's target scan, skipping the
 main-loop sleep, checking teammate sightings less often, and ranking threats less often.
 
-What limits it: the rest of the frame is the bot-by-bot simulation loop, which runs on one thread and is
-not thread-safe. No single remaining item is worth more than a few percent, so reaching 60 at 252 bots
-needs that loop restructured, which is the open problem. One 21-second freeze was seen once in a 20-minute
-run and has not been reproduced; its cause is unknown.
+Third round (found with a sampling profiler built into the plugin, each change measured in a running game):
+- Bot threat lists grow as a round ages: a bot re-adds every special infected that is pinning a teammate on
+  every update, so its list reaches about 300 entries and ranking it took a quarter of the frame 25 minutes
+  into a round (24-28 ticks per second). A faster comparison that gives the game's own answer
+  (`xpm64_threat_fast`) brings that to 3 % of the frame: 37-43 in the same game.
+- A 370 ms frozen frame every 5 seconds came from the bot manager plugin (ABM), whose 5-second timer did
+  cubic work in the number of survivors. Fixed in `abm.sp`; the worst frame is now 60-200 ms.
+- The line-of-sight cache refresh was close to serial because a weak hash piled its entries into a few of
+  its 8 parallel work items. The hash now spreads them evenly, and the refresh runs every 2nd frame
+  (`xpm64_qc_update_every`): about +4 ticks per second with the same bot hit rate.
+- "Can any survivor see this infected?" is answered from the nav mesh when no survivor's area can see the
+  infected's area (`xpm64_teamvis_pvs`): about +1 tick per second. This one is not bit-identical to stock.
+
+Tried and left at stock because it did not pay off: more worker threads (`-threads 7` and `15` are slower
+than the engine's default 3), CPU affinity, a nearest-first victim scan for special infected.
+
+What limits it: what is left of each frame is player simulation for 252 bots (about 42 %), bot thinking
+(19 %), the line-of-sight cache (7 %) and SourceMod plugins (6 %), all on one thread. No single remaining
+item is worth more than a few percent, so reaching 60 at 252 bots needs several more of them or that loop
+restructured. A mild sag remains late in a round (about 46 in the last five minutes of a 20-minute game). One
+21-second freeze was seen once in round two and has not been reproduced; its cause is unknown.
 
 ## Phase 5 - Versus beyond 32 per team ⬜
 The team-swap code between versus rounds still collects each team into 32-entry lists. Survival and co-op

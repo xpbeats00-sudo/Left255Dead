@@ -369,6 +369,7 @@ static int apply_movement_cache_guard(void) {
 // After patching, the game's own InvalidateQueryCache() is called once so every entry comes from the new array.
 // Size: -xpm_querycache N (1024..262144, default 262144 since Phase 4; 1024 = leave the game's cache alone).
 static uint8_t *g_qcache;
+static uint8_t *g_qc_heads; static int g_qc_chains; static bool g_qc_mixed;
 static int apply_querycache_size(void) {
     auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
     if (g_qcache) return 0;
@@ -424,6 +425,27 @@ static int apply_querycache_size(void) {
             for (auto &s : sites) *(uint32_t *)(base + s.rva) = s.value;
             VirtualProtect(base + 0x1aefc0, 0x940, o, &o);
             Msg("[XPM64] applied: server: line-of-sight query cache hash chains %d (was 2048)\n", chains);
+            g_qc_heads = heads; g_qc_chains = chains;
+            // The stock hash is a plain sum of entity handles and constants. The per-frame update splits the chain table
+            // into 8 equal ranges, one work item each, so with the wide table the top three index bits (sums of
+            // handle serial numbers) decide the item: most entries land in one or two items and the update is
+            // close to serial. Mix the sum (multiply, keep the top bits) so entries spread evenly. -xpm_qcmix 0 = off.
+            {
+                uint8_t *hs = base + 0x1af639; static const uint8_t hx[5] = {0x03, 0xC2, 0x03, 0xC7, 0x25};
+                int lg = 0; while ((1 << lg) < chains) lg++;
+                bool want = !(cl && strstr(cl, "-xpm_qcmix 0"));
+                uint8_t *stub = want ? (uint8_t *)VirtualAlloc(NULL, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) : NULL;
+                if (stub && !memcmp(hs, hx, 5) && *(uint32_t *)(hs + 5) == (uint32_t)chains - 1 && VirtualProtect(hs, 9, PAGE_EXECUTE_READWRITE, &o)) {
+                    uint8_t *p = stub;
+                    *p++ = 0x03; *p++ = 0xC2; *p++ = 0x03; *p++ = 0xC7;                                    // add eax,edx ; add eax,edi
+                    *p++ = 0x69; *p++ = 0xC0; *(uint32_t *)p = 0x9E3779B1u; p += 4;                       // imul eax,eax,9E3779B1h
+                    *p++ = 0xC1; *p++ = 0xE8; *p++ = (uint8_t)(32 - lg);                                   // shr eax,32-log2(chains)
+                    *p++ = 0xC3;
+                    hs[0] = 0xE8; *(int32_t *)(hs + 1) = (int32_t)(stub - (hs + 5)); hs[5] = hs[6] = hs[7] = hs[8] = 0x90;
+                    VirtualProtect(hs, 9, o, &o); FlushInstructionCache(GetCurrentProcess(), hs, 9); g_qc_mixed = true;
+                    Msg("[XPM64] applied: server: line-of-sight query cache hash spreads entries evenly over the update work items\n");
+                } else if (want) Msg("[XPM64] BYTE MISMATCH, skipped: query cache hash mixing\n");
+            }
         } else {
             VirtualFree(heads, 0, MEM_RELEASE); heads = NULL;
             Msg("[XPM64] REFUSED query cache chain resize: bytes differ (cache size still applied)\n");
@@ -889,9 +911,18 @@ static int g_gsv_hit, g_gsv_miss, g_tv_hit, g_tv_miss, g_fv_hit, g_fv_miss, g_ts
 static void uas_pump(void);
 static float g_qc_keep;
 static float qc_keep_value(void);
+static ConVar xpm64_qc_update_every("xpm64_qc_update_every", "2", 0, "Run the line-of-sight cache refresh every Nth frame (1 = every frame, stock; 2 = default, +8 % at 126 v 126 with the same bot hit rate)");
+static int qc_update_every(void) { int n = xpm64_qc_update_every.GetInt(); return n < 1 ? 1 : (n > 8 ? 8 : n); }
+CON_COMMAND(xpm64_qcdist, "Line-of-sight cache: entries per update work item (8 equal ranges of the chain table)") {
+    if (!g_qc_heads || g_qc_chains < 8) { Msg("[XPM64] QCDIST stock chain table\n"); return; }
+    int cnt[8] = {0}, used = 0, longest = 0;
+    for (int c = 0; c < g_qc_chains; c++) { int len = 0; for (uint8_t *e = *(uint8_t **)(g_qc_heads + 4 * c); e && len < 100000; e = *(uint8_t **)e) len++; cnt[c / (g_qc_chains / 8)] += len; if (len) used++; if (len > longest) longest = len; }
+    Msg("[XPM64] QCDIST mixed=%d items: %d %d %d %d %d %d %d %d | chains used %d of %d, longest chain %d\n", (int)g_qc_mixed, cnt[0], cnt[1], cnt[2], cnt[3], cnt[4], cnt[5], cnt[6], cnt[7], used, g_qc_chains, longest);
+}
 static void __cdecl qc_update_timed(void) {
     if (g_uas_ready) uas_pump();
     g_qc_keep = qc_keep_value();
+    { static unsigned ctr; int every = qc_update_every(); if (every > 1 && (++ctr % (unsigned)every) != 0) return; }
     LARGE_INTEGER a, b, fq; QueryPerformanceCounter(&a);
     ((void(__cdecl *)(void))(g_server_base + 0x1af850))();
     QueryPerformanceCounter(&b); QueryPerformanceFrequency(&fq);
@@ -1105,6 +1136,44 @@ static int apply_scriptvalue_cache(void) {
 static ConVar xpm64_teamvis_cache_ms("xpm64_teamvis_cache_ms", "500", 0, "Reuse 'is this player visible to that team' answers for this many milliseconds of game time (0 = ask every time, stock)");
 struct TeamVisEntry { const void *target, *area; int team, mods; float time, range; bool result, valid; };
 static TeamVisEntry g_tv[256];
+// Nav-mesh shortcut for "is this entity visible to the survivor team". The game's answer costs one ray trace per
+// survivor who has the target in view, for three points on the target (up to 378 traces at 126 survivors) every
+// time the answer is "no", i.e. for every hidden Special Infected or common. TerrorNavArea::
+// IsPotentiallyVisibleToTeam (server+0x2e7f30) answers from the nav mesh's precomputed visibility whether ANY
+// living survivor's area can see the target's area. If none can, and no living survivor is within 200 units
+// (the same close-range exception the game's own zombie vision uses), the answer is "not visible" without
+// tracing. Anything else runs the game's full check. xpm64_teamvis_pvs 0 = stock.
+static ConVar xpm64_teamvis_pvs("xpm64_teamvis_pvs", "1", 0, "Team visibility checks answer 'not visible' from nav-mesh visibility when no survivor's area can see the target's area and none is within 200 units (0 = always trace, stock)");
+static unsigned g_tvp_reject, g_tvp_full, g_tl_skipped, g_vs_calls, g_vs_skipped, g_vs_cands;
+static int xpm_maxclients(void);
+static bool teamvis_pvs_hidden(const void *target, int team, void *area) {
+    uint8_t *b = g_server_base;
+    if (!b || !target || team != 2 || !g_xedicts || !xpm64_teamvis_pvs.GetBool()) return false;
+    if (((int(__thiscall *)(const void *))(b + 0x535e0))(target) == team) return false;                       // GetTeamNumber
+    void *a = area;
+    if (!a) {
+        void *bcc = ((void *(__thiscall *)(const void *))(*(void ***)target)[0x140 / 4])(target);             // MyCombatCharacterPointer
+        if (!bcc) return false;
+        a = ((void *(__thiscall *)(void *))(*(void ***)bcc)[0x528 / 4])(bcc);                                 // GetLastKnownArea
+    }
+    if (!a) return false;
+    if (((bool(__thiscall *)(void *, int))(b + 0x2e7f30))(a, team)) { g_tvp_full++; return false; }           // potentially visible -> full check
+    if (*(uint32_t *)((const uint8_t *)target + 0x138) & 0x800) ((void(__thiscall *)(const void *))(b + 0x5a210))(target);
+    const float *to = (const float *)((const uint8_t *)target + 0x2CC);
+    int mc = xpm_maxclients();
+    for (int i = 1; i <= mc; i++) {
+        edict_t *e = g_xedicts + i; if (e->IsFree() || !e->GetUnknown()) continue;
+        void *p = (void *)e->GetUnknown()->GetBaseEntity(); if (!p) continue;
+        if (((int(__thiscall *)(void *))(b + 0x535e0))(p) != team) continue;
+        if (!((bool(__thiscall *)(void *))(*(void ***)p)[0x128 / 4])(p)) continue;                            // IsAlive
+        if (*(uint32_t *)((uint8_t *)p + 0x138) & 0x800) ((void(__thiscall *)(void *))(b + 0x5a210))(p);
+        const float *po = (const float *)((uint8_t *)p + 0x2CC);
+        float dx = po[0] - to[0], dy = po[1] - to[1], dz = po[2] - to[2];
+        if (dx * dx + dy * dy + dz * dz < 200.0f * 200.0f) { g_tvp_full++; return false; }
+    }
+    g_tvp_reject++;
+    return true;
+}
 static bool __fastcall teamvis_hook(void *self, void *edx, const void *target, int team, int mods, float range, void *area) {
     typedef bool(__thiscall *Tv_t)(void *, const void *, int, int, float, void *);
     Tv_t org = (Tv_t)(g_server_base + 0x28fcc0);
@@ -1112,12 +1181,12 @@ static bool __fastcall teamvis_hook(void *self, void *edx, const void *target, i
     CGlobalVars *gv = server_globals();
     edict_t *e = target ? *(edict_t **)((const uint8_t *)target + 0x28) : NULL;
     int idx = (e && g_xedicts) ? (int)(e - g_xedicts) : 0;
-    if (ttl <= 0.0f || !gv || idx < 1 || idx > 255) return org(self, target, team, mods, range, area);
+    if (ttl <= 0.0f || !gv || idx < 1 || idx > 255) return teamvis_pvs_hidden(target, team, area) ? false : org(self, target, team, mods, range, area);
     TeamVisEntry &c = g_tv[idx];
     float now = gv->curtime;
     if (c.valid && c.target == target && c.team == team && c.mods == mods && c.range == range && c.area == area
         && now >= c.time && now - c.time < ttl) { g_tv_hit++; return c.result; }
-    bool r = org(self, target, team, mods, range, area);
+    bool r = teamvis_pvs_hidden(target, team, area) ? false : org(self, target, team, mods, range, area);
     c.target = target; c.area = area; c.team = team; c.mods = mods; c.range = range; c.time = now; c.result = r; c.valid = true;
     g_tv_miss++;
     return r;
@@ -1231,20 +1300,185 @@ static int apply_friend_los(void) {
 // front stays in front" (threat2), which ends each insertion step at once and leaves the list as it was.
 // New threats wait at the tail until the next ranked update. 1 = stock.
 static ConVar xpm64_threat_sort_every("xpm64_threat_sort_every", "1", 0, "Survivor bots re-rank their threat list every Nth update (1 = every update, stock)");
-struct ThreatSortState { int tick; unsigned ctr; bool skip; };
+struct ThreatSortState { int tick; unsigned ctr; bool skip; int stick; int cnt; };
+static unsigned g_tsu_updates, g_tsu_max, g_tsu_brk, g_tsu_shift, g_tsu_null;
 static ThreatSortState g_ts[256];
+// Fast threat comparison. A bot's list holds ~250 actors at 126 v 126 and each update makes ~2,400 comparisons
+// (about a million a second), each one going IIntention::SelectMoreDangerousThreat (server+0x4acb30: a
+// dynamic_cast per responder) -> Behavior (server+0x3a0e80: walks the action stack, one virtual call per action)
+// -> SurvivorBehavior::SelectMoreDangerousThreat (server+0x3ab3f0). Once per bot update tf_setup() walks the same
+// responders and action stack and checks WHICH function would answer: if every action asked before
+// SurvivorBehavior's has the default "no opinion" stub (xor eax,eax; ret 10h) the answer is always
+// SurvivorBehavior's, and that one is a pure function of per-threat facts (immediately dangerous, Tank,
+// dangerous, distance to the subject). Those facts are computed once per threat per update (same game functions,
+// same order of evaluation) and the comparison is then done here. Any other action in the way (for example a
+// bot freeing a pinned friend) -> the game's own path for that update. xpm64_threat_fast: 0 = stock,
+// 1 = fast, 2 = verify (run both, count differences in xpm64_tsstats, return the game's answer).
+static ConVar xpm64_threat_fast("xpm64_threat_fast", "1", 0, "Survivor bot threat comparisons: 0 = stock, 1 = fast path with identical answers, 2 = verify (run both and count differences)");
+static inline bool danger_memo(int which, uint32_t rva, void *self, void *subject, void *threat);
+struct TfKey { void *t; unsigned gen; uint8_t have, imm, dng; int cls; float dist; };
+static TfKey g_tf[1024]; static unsigned g_tf_gen = 1, g_tf_count;
+static void *g_tf_self, *g_tf_int, *g_tf_subj, *g_tf_arg; static int g_tf_tick; static bool g_tf_ok;
+static unsigned g_tf_fast, g_tf_mismatch, g_tf_upd_fast, g_tf_upd_slow, g_tf_mm_subj, g_tf_mm_nowslow, g_tf_mm_same, g_tf_mm_redo_ok, g_tf_upd_cap;
+struct TfWhy { uint32_t key; unsigned n; }; static TfWhy g_tf_why[24];
+static bool tf_no(uint32_t key) { for (auto &w : g_tf_why) { if (w.key == key || !w.n) { w.key = key; w.n++; break; } } return false; }
+static void *tf_handle(uint32_t h) {
+    if (h == 0xFFFFFFFFu) return NULL;
+    uint8_t *e = *(uint8_t **)(g_server_base + 0x75e9b8) + (h & 0xFFF) * 16 + 4;
+    return *(uint32_t *)(e + 4) == (h >> 12) ? *(void **)e : NULL;
+}
+// Walks the responders and action stack the way the game's dispatcher would for (me, subject) and reports
+// whether SurvivorBehavior ends up answering, and for which subject. SurvivorLiberateBesiegedFriend
+// (server+0x3b6690; most bots in a 126 v 126 fight are in it) either has no opinion or re-asks the whole
+// intention with its captive as the subject; which of the two depends only on me, subject and the captive
+// (range < 300 and able to see), so it is evaluated once per update here instead of once per comparison.
+static bool tf_walk(void *self, void *me, void *subject, int depth) {
+    uint8_t *b = g_server_base;
+    void *intent = (uint8_t *)self - 0x14;
+    void *sub = ((void *(__thiscall *)(void *))(*(void ***)intent)[1])(intent);                               // FirstContainedResponder
+    for (int guard = 0; sub && guard < 16; guard++) {
+        void *q = ((void *(__cdecl *)(void *, int, void *, void *, int))(b + 0x55e36e))(sub, 0, b + 0x76e714, b + 0x7b51f0, 0);   // dynamic_cast<IContextualQuery *>
+        if (q) {
+            if ((*(void ***)q)[7] != (void *)(b + 0x3a0e80)) return tf_no(0x40000000u | (uint32_t)((uint8_t *)(*(void ***)q)[7] - b));
+            uint8_t *a = *(uint8_t **)((uint8_t *)q + 4);
+            if (a) {
+                while (*(uint8_t **)(a + 0x10)) a = *(uint8_t **)(a + 0x10);                                  // innermost child action
+                int g2 = 0;
+                for (; a && g2 < 64; g2++) {
+                    uint8_t *parent = *(uint8_t **)(a + 0xC);
+                    int g3 = 0;
+                    for (uint8_t *bq = a; bq; bq = *(uint8_t **)(bq + 0x14)) {                                // this action, then the ones buried under it
+                        if (++g3 > 64) return tf_no(5);
+                        uint8_t *f = (uint8_t *)(*(void ***)(bq + 4))[7];
+                        if (f == b + 0x3ab3f0) {                                                              // SurvivorBehavior: always answers
+                            if (!subject || !((bool(__thiscall *)(void *))(*(void ***)subject)[0x168 / 4])(subject)) return tf_no(3);   // IsPlayer
+                            g_tf_subj = subject; return true;
+                        }
+                        if (f == b + 0x3b6690) {                                                              // SurvivorLiberateBesiegedFriend
+                            if (((bool(__thiscall *)(void *, void *))(*(void ***)me)[0xDC / 4])(me, subject)) {             // IsSelf
+                                void *cap = tf_handle(*(uint32_t *)(bq + 4 + 0x30));
+                                bool cond = ((bool(__thiscall *)(void *, void *, float))(*(void ***)me)[0x114 / 4])(me, cap, *(float *)(b + 0x5df7d8));   // IsRangeLessThan( captive, 300 )
+                                if (cond) {
+                                    void *vis = ((void *(__thiscall *)(void *))(*(void ***)me)[0xC8 / 4])(me);
+                                    cond = ((bool(__thiscall *)(void *, void *, int, void *))(*(void ***)vis)[0xD0 / 4])(vis, tf_handle(*(uint32_t *)(bq + 4 + 0x30)), 1, NULL);   // IsAbleToSee( captive, DISREGARD_FOV )
+                                }
+                                if (cond) {
+                                    if (!cap || depth >= 2) return tf_no(8);
+                                    void *ent = ((void *(__thiscall *)(void *))(*(void ***)me)[0xB0 / 4])(me);
+                                    void *nb2 = (uint8_t *)ent + 0x4040;
+                                    void *I2 = ((void *(__thiscall *)(void *))(*(void ***)nb2)[0xC4 / 4])(nb2);
+                                    if (!I2 || (uint8_t *)I2 + 0x14 != (uint8_t *)self) return tf_no(9);
+                                    return tf_walk(self, me, cap, depth + 1);
+                                }
+                            }
+                            continue;
+                        }
+                        if (!(f[0] == 0x33 && f[1] == 0xC0 && f[2] == 0xC2 && f[3] == 0x10 && f[4] == 0x00)) return tf_no(0x80000000u | (uint32_t)(f - b));
+                    }
+                    a = parent;
+                }
+                if (a) return tf_no(6);
+            }
+        }
+        sub = ((void *(__thiscall *)(void *, void *))(*(void ***)intent)[2])(intent, sub);                    // NextContainedResponder
+    }
+    return tf_no(7);
+}
+static bool tf_setup(void *self, void *me, void *subject) {
+    uint8_t *b = g_server_base;
+    if (!b || !me || !subject || (*(void ***)self)[7] != (void *)(b + 0x4acb30)) return tf_no(1);
+    if (*(float *)(b + 0x5df7d8) != 300.0f) return tf_no(10);
+    void *bot = ((void *(__thiscall *)(void *))(*(void ***)me)[0xB8 / 4])(me); if (!bot) return tf_no(2);     // MySurvivorBotPointer
+    void *nb = (uint8_t *)bot + 0x4040;
+    void *I = ((void *(__thiscall *)(void *))(*(void ***)nb)[0xC4 / 4])(nb); if (!I) return tf_no(4);          // GetIntentionInterface
+    g_tf_int = I;
+    return tf_walk(self, me, subject, 0);
+}
+static inline TfKey *tf_key(void *t) {
+    unsigned h = ((unsigned)(uintptr_t)t >> 4) * 2654435761u; h = (h ^ (h >> 15)) & 1023;
+    for (int i = 0; i < 1024; i++, h = (h + 1) & 1023) {
+        TfKey &k = g_tf[h];
+        if (k.gen != g_tf_gen) { if (g_tf_count > 900) return NULL; g_tf_count++; k.gen = g_tf_gen; k.t = t; k.have = 0; return &k; }
+        if (k.t == t) return &k;
+    }
+    return NULL;
+}
+static inline void tf_abs(void *e) { if (*(uint32_t *)((uint8_t *)e + 0x138) & 0x800) ((void(__thiscall *)(void *))(g_server_base + 0x5a210))(e); }
+static inline bool tf_imm(TfKey *k) { if (!(k->have & 1)) { k->imm = danger_memo(0, 0x3a1ba0, g_tf_int, g_tf_subj, k->t); k->have |= 1; } return k->imm != 0; }
+static inline bool tf_dng(TfKey *k) { if (!(k->have & 2)) { k->dng = danger_memo(1, 0x3a0260, g_tf_int, g_tf_subj, k->t); k->have |= 2; } return k->dng != 0; }
+static inline int tf_cls(TfKey *k) { if (!(k->have & 4)) { k->cls = ((int(__cdecl *)(void *))(g_server_base + 0x2fc4c0))(k->t); k->have |= 4; } return k->cls; }
+static inline float tf_dist(TfKey *k) {
+    if (!(k->have & 8)) {
+        tf_abs(k->t); tf_abs(g_tf_subj);
+        const float *s = (const float *)((uint8_t *)g_tf_subj + 0x2CC), *p = (const float *)((uint8_t *)k->t + 0x2CC);
+        float dx = s[0] - p[0], dy = s[1] - p[1], dz = s[2] - p[2];
+        float d = dx * dx; d += dy * dy; d += dz * dz; k->dist = d; k->have |= 8;
+    }
+    return k->dist;
+}
+static void *tf_compare(void *t1, void *t2) {
+    TfKey *k1 = tf_key(t1); if (!k1) return NULL;
+    TfKey *k2 = tf_key(t2); if (!k2) return NULL;
+    if (tf_imm(k1)) { if (tf_imm(k2)) return tf_dist(k1) < tf_dist(k2) ? t1 : t2; return t1; }
+    if (tf_imm(k2)) return t2;
+    int c1 = tf_cls(k1), c2 = tf_cls(k2);
+    if (c1 != c2) { if (c1 == 8) return t1; if (c2 == 8) return t2; }
+    if (tf_dng(k1)) { if (tf_dng(k2)) return tf_dist(k1) < tf_dist(k2) ? t1 : t2; return t1; }
+    if (tf_dng(k2)) return t2;
+    return tf_dist(k1) < tf_dist(k2) ? t1 : t2;
+}
+static int g_tf_logged;
+static void tf_log_mismatch(void *subject, void *t1, void *t2, void *f, void *r) {
+    if (g_tf_logged >= 24) return; g_tf_logged++;
+    typedef bool(__thiscall *Dg_t)(void *, void *, void *);
+    void *t[2] = {t1, t2}; char line[2][160];
+    for (int i = 0; i < 2; i++) {
+        TfKey *k = tf_key(t[i]);
+        bool immNow = ((Dg_t)(g_server_base + 0x3a1ba0))(g_tf_int, g_tf_subj, t[i]), dngNow = ((Dg_t)(g_server_base + 0x3a0260))(g_tf_int, g_tf_subj, t[i]);
+        int clsNow = ((int(__cdecl *)(void *))(g_server_base + 0x2fc4c0))(t[i]);
+        _snprintf(line[i], sizeof(line[i]), "have=%x imm=%d/%d dng=%d/%d cls=%d/%d dist=%.3f slot=%d", k ? k->have : -1, k ? k->imm : -1, (int)immNow, k ? k->dng : -1, (int)dngNow, k ? k->cls : -1, clsNow, k ? k->dist : -1.0f, ent_slot(t[i])); line[i][159] = 0;
+    }
+    Msg("[XPM64] TFDIFF tick=%d captive=%d fast=%s game=%s | t1 %s | t2 %s\n", g_tf_tick, g_tf_subj != subject, f == t1 ? "t1" : "t2", r == t1 ? "t1" : (r == t2 ? "t2" : "other"), line[0], line[1]);
+}
 static void *__fastcall threatsort_hook(void *self, void *edx, void *me, void *subject, void *t1, void *t2) {
     typedef void *(__thiscall *Sel_t)(void *, void *, void *, void *, void *);
     int n = xpm64_threat_sort_every.GetInt();
     CGlobalVars *gv = server_globals();
-    int slot = (n > 1 && gv) ? ent_slot(subject) : 0;
-    if (slot) {
+    int slot = gv ? ent_slot(subject) : 0;
+    if (slot && n > 1) {
         ThreatSortState &s = g_ts[slot];
         if (s.tick != gv->tickcount) { s.tick = gv->tickcount; s.skip = ((s.ctr++ + (unsigned)slot) % (unsigned)n) != 0; }
         if (s.skip) { g_ts_skipped++; return t2; }
     }
     g_ts_run++;
-    return ((Sel_t)(*(void ***)self)[0x1C / 4])(self, me, subject, t1, t2);
+    void *r = NULL; bool have = false;
+    int mode = xpm64_threat_fast.GetInt();
+    if (mode && gv && t1 && t2) {
+        if (g_tf_self != self || g_tf_tick != gv->tickcount) {
+            g_tf_self = self; g_tf_tick = gv->tickcount; g_tf_gen++; g_tf_count = 0;
+            g_tf_arg = subject; g_tf_ok = tf_setup(self, me, subject); if (g_tf_ok) { g_tf_upd_fast++; if (g_tf_subj != subject) g_tf_upd_cap++; } else g_tf_upd_slow++;
+        }
+        if (g_tf_ok && g_tf_arg == subject) {
+            void *f = tf_compare(t1, t2);
+            if (f) {
+                if (mode == 2) { r = ((Sel_t)(*(void ***)self)[0x1C / 4])(self, me, subject, t1, t2); if (r != f) { g_tf_mismatch++; tf_log_mismatch(subject, t1, t2, f, r); void *os = g_tf_subj; bool ok2 = tf_walk(self, me, subject, 0); void *ns = g_tf_subj; if (!ok2) g_tf_mm_nowslow++; else if (ns != os) g_tf_mm_subj++; else { g_tf_mm_same++; g_tf_gen++; g_tf_count = 0; if (tf_compare(t1, t2) == r) g_tf_mm_redo_ok++; } g_tf_subj = ns; g_tf_ok = ok2; } }
+                else r = f;
+                g_tf_fast++; have = true;
+            }
+        }
+    }
+    if (!have) r = ((Sel_t)(*(void ***)self)[0x1C / 4])(self, me, subject, t1, t2);
+    if (slot) { ThreatSortState &q = g_ts[slot]; if (q.stick != gv->tickcount) { q.stick = gv->tickcount; g_tsu_updates++; q.cnt = 0; } if ((unsigned)++q.cnt > g_tsu_max) g_tsu_max = q.cnt; }
+    if (!r) g_tsu_null++; else if (r == t2) g_tsu_brk++; else g_tsu_shift++;
+    return r;
+}
+CON_COMMAND(xpm64_tsstats, "Threat ranking: comparisons per bot update since the last call") {
+    Msg("[XPM64] TEAMVIS answered from nav visibility=%u full checks=%u | tongue log lines dropped=%u\n", g_tvp_reject, g_tvp_full, g_tl_skipped); g_tvp_reject = g_tvp_full = 0;
+    Msg("[XPM64] VICTIMSCAN calls=%u skipped by nav visibility=%u survivors offered per scan=%.1f\n", g_vs_calls, g_vs_skipped, g_vs_calls > g_vs_skipped ? (double)g_vs_cands / (g_vs_calls - g_vs_skipped) : 0.0); g_vs_calls = g_vs_skipped = g_vs_cands = 0;
+    Msg("[XPM64] TSSTATS updates=%u comparisons=%u per_update=%.1f max_per_update=%u kept_order=%u moved=%u no_opinion=%u | fast=%u differences=%u updates_fast=%u updates_game_path=%u | diff: subject_changed=%u now_game_path=%u same_subject=%u (recompute agrees %u) | updates_for_captive=%u\n", g_tsu_updates, g_tsu_brk + g_tsu_shift + g_tsu_null, g_tsu_updates ? (double)(g_tsu_brk + g_tsu_shift + g_tsu_null) / g_tsu_updates : 0.0, g_tsu_max, g_tsu_brk, g_tsu_shift, g_tsu_null, g_tf_fast, g_tf_mismatch, g_tf_upd_fast, g_tf_upd_slow, g_tf_mm_subj, g_tf_mm_nowslow, g_tf_mm_same, g_tf_mm_redo_ok, g_tf_upd_cap);
+    g_tf_mm_subj = g_tf_mm_nowslow = g_tf_mm_same = g_tf_mm_redo_ok = g_tf_upd_cap = 0;
+    g_tsu_updates = g_tsu_max = g_tsu_brk = g_tsu_shift = g_tsu_null = g_tf_fast = g_tf_mismatch = g_tf_upd_fast = g_tf_upd_slow = 0;
+    for (auto &w : g_tf_why) { if (w.n) Msg("[XPM64] TSWHY game path because 0x%x: %u updates\n", w.key, w.n); w.key = 0; w.n = 0; }
 }
 static int apply_threat_sort(void) {
     static bool done; if (done) return 0; done = true;
@@ -1327,6 +1561,103 @@ static int apply_danger_memo(void) {
     n += redirect_all_calls(0x3a0260, (void *)&danger_hook, 9, "threat 'dangerous' answers reused per tick (xpm64_danger_memo)");
     return n;
 }
+// Smoker tongue log line. CTongue::UpdateTongueTarget runs for every Smoker every tick and, whenever the Smoker's
+// potential target changed, calls AbilityDebug( victim, "Tongue targeting new victim." ). That overload is not
+// gated by tongue_debug: it formats both players' full log identities and writes a server log line. With 126
+// survivors in range the target changes almost every tick, so ~20 Smokers write hundreds of log lines a second
+// (about 3 % of the frame at 126 v 126). The indirect call at server+0x36e25f now goes through tongue_log_hook,
+// which drops the line unless xpm64_tongue_target_log is 1 (stock). Log output only; game state is untouched.
+static ConVar xpm64_tongue_target_log("xpm64_tongue_target_log", "0", 0, "Write the game's '(TONGUE) Tongue targeting new victim' log line on every Smoker target change (1 = stock; 0 saves ~3 % of the frame at 126 v 126)");
+static void __cdecl tongue_log_hook(void *self, void *victim, const char *fmt) {
+    if (xpm64_tongue_target_log.GetBool()) { ((void(__cdecl *)(void *, void *, const char *))(*(void ***)self)[0x38C / 4])(self, victim, fmt); return; }
+    g_tl_skipped++;
+}
+static int apply_tongue_log(void) {
+    static bool done; if (done) return 0; done = true;
+    auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
+    uint8_t *s = base + 0x36e25f;
+    // mov edx,[eax+38Ch]; push offset text; push ecx; push ebx; call edx; add esp,0Ch
+    static const uint8_t a[7] = {0x8B, 0x90, 0x8C, 0x03, 0x00, 0x00, 0x68}, b2[7] = {0x51, 0x53, 0xFF, 0xD2, 0x83, 0xC4, 0x0C};
+    DWORD o;
+    if (memcmp(s, a, 7) || memcmp(s + 11, b2, 7) || !VirtualProtect(s, 6, PAGE_EXECUTE_READWRITE, &o)) { Msg("[XPM64] BYTE MISMATCH, skipped: Smoker target log line\n"); return 0; }
+    s[0] = 0xBA; *(uint32_t *)(s + 1) = (uint32_t)(uintptr_t)&tongue_log_hook; s[5] = 0x90;    // mov edx,offset tongue_log_hook ; nop
+    VirtualProtect(s, 6, o, &o); FlushInstructionCache(GetCurrentProcess(), s, 6);
+    Msg("[XPM64] applied: server: Smoker 'targeting new victim' log line off by default (xpm64_tongue_target_log)\n");
+    return 1;
+}
+// Special Infected victim choice. BossZombiePlayerBot::ChooseVictim (server+0x4255e0, every 0.3 s per bot)
+// runs ForEachSurvivor( ClosestVisibleSurvivorScan ) (loop server+0x3666e0, functor server+0x2ccf70): survivors
+// are visited in slot order and every one that is closer than the best visible one so far costs a ray trace;
+// a bot that can see nobody traces to all 126. The functor's result does not depend on the visiting order
+// (closest visible survivor; equal distances keep the lower slot), so the loop is replaced by one that visits
+// survivors nearest first: after the first visible one every other is rejected by the functor's own distance
+// test before any trace. For ChooseVictim the scan is skipped entirely when the nav mesh says no living
+// survivor's area can see the bot's area and no survivor is within 200 units (same rule as
+// xpm64_teamvis_pvs, and the rule the game's own zombie vision uses before tracing).
+// xpm64_victim_scan: 0 = stock loop (default: 2 vs 0 measured 52.1 vs 53.2 ticks/s, no gain), 1 = nearest first,
+// 2 = nearest first + nav-mesh skip.
+static ConVar xpm64_victim_scan("xpm64_victim_scan", "0", 0, "Special Infected victim scan: 0 = stock (slot order; default, the others gave no measurable gain), 1 = nearest survivor first (same result, fewer traces), 2 = also skip the scan when the nav mesh says no survivor can see the bot");
+static bool cvs_run(void *functor, void *nextbot, int mode) {
+    uint8_t *b = g_server_base; CGlobalVars *gv = server_globals();
+    typedef bool(__thiscall *Op_t)(void *, void *);
+    Op_t op = (Op_t)(b + 0x2ccf70);
+    struct Cand { void *p; float d; };
+    Cand c[256]; int n = 0;
+    const float *pos = (const float *)functor;
+    for (int i = 1; i <= gv->maxClients && n < 256; i++) {
+        void *p = ((void *(__cdecl *)(int))(b + 0x207400))(i); if (!p) continue;                               // UTIL_PlayerByIndex
+        edict_t *e = *(edict_t **)((uint8_t *)p + 0x28); if (!e || e == gv->pEdicts) continue;
+        if (!((bool(__thiscall *)(void *))(*(void ***)p)[0x168 / 4])(p)) continue;                             // IsPlayer
+        if (*(int *)((uint8_t *)p + 0x1F70) == 2) continue;
+        if (((int(__thiscall *)(void *))(b + 0x535e0))(p) != 2) continue;                                      // survivors
+        const float *w = ((const float *(__thiscall *)(void *))(*(void ***)p)[0x284 / 4])(p);                  // the point the functor measures to
+        float dx = w[0] - pos[0], dy = w[1] - pos[1], dz = w[2] - pos[2];
+        float d = dx * dx; d += dy * dy; d += dz * dz;
+        int j = n; while (j > 0 && c[j - 1].d > d) { c[j] = c[j - 1]; j--; }                                   // stable: equal distances stay in slot order
+        c[j].p = p; c[j].d = d; n++;
+    }
+    g_vs_calls++;
+    if (mode >= 2 && nextbot && n > 0 && c[0].d >= 200.0f * 200.0f) {
+        void *ent = ((void *(__thiscall *)(void *))(*(void ***)nextbot)[0xB0 / 4])(nextbot);                  // INextBot::GetEntity
+        void *area = ent ? ((void *(__thiscall *)(void *))(*(void ***)ent)[0x528 / 4])(ent) : NULL;           // GetLastKnownArea
+        if (area && !((bool(__thiscall *)(void *, int))(b + 0x2e7f30))(area, 2)) { g_vs_skipped++; return true; }
+    }
+    g_vs_cands += n;
+    for (int k = 0; k < n; k++) if (!op(functor, c[k].p)) return false;
+    return true;
+}
+static bool __cdecl cvs_hook_nb(void *functor, void *nextbot) {
+    int mode = xpm64_victim_scan.GetInt();
+    if (mode <= 0 || !g_server_base || !server_globals()) return ((bool(__cdecl *)(void *))(g_server_base + 0x3666e0))(functor);
+    return cvs_run(functor, nextbot, mode);
+}
+static bool __cdecl cvs_hook_plain(void *functor) { return cvs_hook_nb(functor, NULL); }
+// ChooseVictim holds its INextBot in esi at the call (it just called esi->GetPosition()); pass it along.
+__declspec(naked) static void cvs_thunk_nb(void) {
+    __asm {
+        push esi
+        push dword ptr [esp + 8]
+        call cvs_hook_nb
+        add esp, 8
+        ret
+    }
+}
+static int apply_victim_scan(void) {
+    static bool done; if (done) return 0; done = true;
+    auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
+    uint8_t *a = base + 0x425783, *c2 = base + 0x366b78, *fn = base + 0x3666e0;
+    // ChooseVictim: mov edx,[esi]; mov eax,[edx+0D0h]; mov ecx,esi; call eax  (GetPosition) shortly before the call
+    static const uint8_t gp[12] = {0x8B, 0x16, 0x8B, 0x82, 0xD0, 0x00, 0x00, 0x00, 0x8B, 0xCE, 0xFF, 0xD0};
+    static const uint8_t opHead[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x6C};
+    bool ok = a[0] == 0xE8 && *(int32_t *)(a + 1) == (int32_t)(fn - (a + 5)) && c2[0] == 0xE8 && *(int32_t *)(c2 + 1) == (int32_t)(fn - (c2 + 5))
+        && !memcmp(base + 0x425721, gp, 12) && !memcmp(base + 0x2ccf70, opHead, 6) && fn[0] == 0x55 && base[0x2e7f30] == 0x55;
+    DWORD o;
+    if (!ok || !VirtualProtect(a, 5, PAGE_EXECUTE_READWRITE, &o)) { Msg("[XPM64] BYTE MISMATCH, skipped: Special Infected victim scan order\n"); return 0; }
+    *(int32_t *)(a + 1) = (int32_t)((uint8_t *)&cvs_thunk_nb - (a + 5)); VirtualProtect(a, 5, o, &o); FlushInstructionCache(GetCurrentProcess(), a, 5);
+    if (VirtualProtect(c2, 5, PAGE_EXECUTE_READWRITE, &o)) { *(int32_t *)(c2 + 1) = (int32_t)((uint8_t *)&cvs_hook_plain - (c2 + 5)); VirtualProtect(c2, 5, o, &o); FlushInstructionCache(GetCurrentProcess(), c2, 5); }
+    Msg("[XPM64] applied: server: Special Infected victim scan visits the nearest survivor first (xpm64_victim_scan)\n");
+    return 1;
+}
 static int apply_p4_throttles(void) {
     static bool done; if (done) return 0;
     auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
@@ -1343,6 +1674,8 @@ static int apply_p4_throttles(void) {
     if (redirect_call5(base + 0x3638a6, c1, (void *)&chg_hook)) {
         n++; Msg("[XPM64] applied: server: Charger target scan every N ticks (xpm64_charge_scan_ticks)\n");
     } else Msg("[XPM64] BYTE MISMATCH, skipped: Charger target scan throttle\n");
+    n += apply_tongue_log();
+    n += apply_victim_scan();
     done = true;
     return n;
 }
@@ -1681,6 +2014,100 @@ static void vprof_tick(double now) {
     if (g_vpState == 2 && now >= g_vpStart + 20.0) { g_xeng->ServerCommand("vprof_generate_report\nvprof_generate_report_budget\nvprof_off\n"); Msg("[XPM64] VPROF report\n"); g_vpState = 3; }
 }
 
+#include <intrin.h>
+// ---- in-process sampling profiler (diagnostic) ----
+// xpm64_prof_start [max_samples] starts a thread that suspends the main thread about every millisecond and
+// records its instruction pointer, the EBP frame chain and every stack word that looks like a return address.
+// xpm64_prof_stop writes xpm64_prof.bin (module list + samples) to the server folder for offline analysis.
+// Nothing is allocated while the main thread is suspended (it may hold the heap lock).
+#pragma pack(push, 1)
+struct ProfSample { uint32_t eip, nEbp, nScan, ebp[48], scan[96], tick, usec; };
+struct ProfMod { uint32_t base, size; char name[56]; };
+#pragma pack(pop)
+static ProfSample *g_pf_buf; static volatile LONG g_pf_n, g_pf_run; static int g_pf_cap;
+static HANDLE g_pf_main, g_pf_thread; static uint32_t g_pf_stackBase;
+static ProfMod g_pf_mods[160]; static int g_pf_nmods; static uint8_t g_pf_map[65536];
+static void prof_note_main(void) {
+    if (g_pf_main) return;
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_pf_main, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    g_pf_stackBase = (uint32_t)__readfsdword(4);
+}
+static inline bool prof_is_ret(uint32_t w) {
+    int i = g_pf_map[w >> 16]; if (!i) return false; i--;
+    {
+        uint32_t b = g_pf_mods[i].base;
+        if (w - b - 0x1008u < g_pf_mods[i].size - 0x1008u) {
+            const uint8_t *p = (const uint8_t *)w;
+            return p[-5] == 0xE8 || p[-2] == 0xFF || p[-3] == 0xFF || p[-6] == 0xFF || p[-7] == 0xFF;
+        }
+    }
+    return false;
+}
+static DWORD WINAPI prof_thread(LPVOID) {
+    unsigned spin = 0;
+    HMODULE mm = LoadLibraryA("winmm.dll");
+    typedef UINT(WINAPI *Tp_t)(UINT); Tp_t tb = mm ? (Tp_t)GetProcAddress(mm, "timeBeginPeriod") : NULL, te = mm ? (Tp_t)GetProcAddress(mm, "timeEndPeriod") : NULL;
+    if (tb) tb(1);
+    LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
+    while (g_pf_run) {
+        Sleep(1);
+        // random extra delay of 0-1 ms so samples are not locked to the timer tick the main thread also wakes on
+        spin = spin * 1103515245u + 12345u; { LARGE_INTEGER a, c; QueryPerformanceCounter(&a); LONGLONG until = a.QuadPart + (LONGLONG)((spin >> 16) & 0x3ff) * fq.QuadPart / 1024000; do { QueryPerformanceCounter(&c); } while (c.QuadPart < until); }
+        LONG n = g_pf_n; if (n >= g_pf_cap) break;
+        ProfSample *s = g_pf_buf + n;
+        if (SuspendThread(g_pf_main) == (DWORD)-1) continue;
+        CONTEXT c; c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        if (GetThreadContext(g_pf_main, &c)) {
+            __try {
+                s->eip = c.Eip; s->nEbp = 0; s->nScan = 0;
+                { CGlobalVars *pg = server_globals(); s->tick = pg ? (uint32_t)pg->tickcount : 0; LARGE_INTEGER qn; QueryPerformanceCounter(&qn); s->usec = (uint32_t)((qn.QuadPart * 1000000) / fq.QuadPart); }
+                uint32_t lo = c.Esp, hi = g_pf_stackBase;
+                if (lo < hi && hi - lo < 0x100000) {
+                    uint32_t bp = c.Ebp;
+                    while (s->nEbp < 48 && bp >= lo && bp + 8 <= hi && !(bp & 3)) { uint32_t nx = ((uint32_t *)bp)[0]; s->ebp[s->nEbp++] = ((uint32_t *)bp)[1]; if (nx <= bp) break; bp = nx; }
+                    uint32_t end = lo + 0x18000; if (end > hi) end = hi;
+                    for (uint32_t a = lo & ~3u; a + 4 <= end && s->nScan < 96; a += 4) { uint32_t w = *(uint32_t *)a; if (w > 0x10000 && prof_is_ret(w)) s->scan[s->nScan++] = w; }
+                }
+                g_pf_n = n + 1;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+        ResumeThread(g_pf_main);
+    }
+    if (te) te(1);
+    g_pf_run = 0; return 0;
+}
+CON_COMMAND(xpm64_prof_start, "Start the in-process sampling profiler: xpm64_prof_start [max_samples]") {
+    if (g_pf_run || !g_pf_main) { Msg("[XPM64] PROF already running or main thread unknown\n"); return; }
+    if (g_pf_thread) { WaitForSingleObject(g_pf_thread, 2000); CloseHandle(g_pf_thread); g_pf_thread = NULL; }
+    int cap = args.ArgC() > 1 ? atoi(args[1]) : 60000; if (cap < 1000) cap = 1000; if (cap > 400000) cap = 400000;
+    if (g_pf_buf) VirtualFree(g_pf_buf, 0, MEM_RELEASE);
+    g_pf_buf = (ProfSample *)VirtualAlloc(NULL, (SIZE_T)cap * sizeof(ProfSample), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!g_pf_buf) { Msg("[XPM64] PROF alloc failed\n"); return; }
+    g_pf_cap = cap; g_pf_n = 0; g_pf_nmods = 0;
+    HMODULE mods[160]; DWORD need = 0;
+    if (EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &need)) {
+        int cnt = (int)(need / sizeof(HMODULE)); if (cnt > 160) cnt = 160;
+        for (int i = 0; i < cnt; i++) { MODULEINFO mi; if (!GetModuleInformation(GetCurrentProcess(), mods[i], &mi, sizeof(mi)) || mi.SizeOfImage < 0x2000) continue;
+            ProfMod &m = g_pf_mods[g_pf_nmods++]; m.base = (uint32_t)(uintptr_t)mi.lpBaseOfDll; m.size = mi.SizeOfImage; m.name[0] = 0; GetModuleBaseNameA(GetCurrentProcess(), mods[i], m.name, sizeof(m.name) - 1); }
+    }
+    memset(g_pf_map, 0, sizeof(g_pf_map));
+    for (int i = 0; i < g_pf_nmods; i++) for (uint32_t pg = g_pf_mods[i].base >> 16; pg <= ((g_pf_mods[i].base + g_pf_mods[i].size - 1) >> 16); pg++) g_pf_map[pg] = (uint8_t)(i + 1);
+    g_pf_run = 1; g_pf_thread = CreateThread(NULL, 0, prof_thread, NULL, 0, NULL);
+    if (g_pf_thread) SetThreadPriority(g_pf_thread, THREAD_PRIORITY_TIME_CRITICAL);
+    Msg("[XPM64] PROF started cap=%d modules=%d\n", cap, g_pf_nmods);
+}
+CON_COMMAND(xpm64_prof_stop, "Stop the sampling profiler and write xpm64_prof.bin: xpm64_prof_stop [file]") {
+    g_pf_run = 0; if (g_pf_thread) { WaitForSingleObject(g_pf_thread, 2000); CloseHandle(g_pf_thread); g_pf_thread = NULL; }
+    if (!g_pf_buf) { Msg("[XPM64] PROF nothing recorded\n"); return; }
+    const char *fn = args.ArgC() > 1 ? args[1] : "xpm64_prof.bin";
+    HANDLE f = CreateFileA(fn, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) { Msg("[XPM64] PROF cannot write %s\n", fn); return; }
+    DWORD wr; uint32_t hdr[4] = {0x464F5250, (uint32_t)g_pf_n, (uint32_t)g_pf_nmods, sizeof(ProfSample)};
+    WriteFile(f, hdr, sizeof(hdr), &wr, NULL); WriteFile(f, g_pf_mods, g_pf_nmods * sizeof(ProfMod), &wr, NULL);
+    WriteFile(f, g_pf_buf, (DWORD)g_pf_n * sizeof(ProfSample), &wr, NULL); CloseHandle(f);
+    Msg("[XPM64] PROF wrote %d samples to %s\n", (int)g_pf_n, fn);
+}
+
 extern float g_vision_mult;
 extern int g_halfrate; extern CGlobalVars *g_hr_gv;
 extern int g_think_rate; extern CGlobalVars *g_think_gv;
@@ -1691,6 +2118,7 @@ static ConVar xpm64_think_rate("xpm64_think_rate", "1", 0, "Entity Think rate li
 static ConVar xpm64_ai_stagger("xpm64_ai_stagger", "1", 0, "Stagger NextBot AI updates across N ticks (1=disabled, 2+=spread AI think). Only affects bots; movement runs every tick.");
 
 void xpm64_game_frame(void) {
+    prof_note_main();
     { float m = xpm64_vision_scan_mult.GetFloat(); g_vision_mult = (m < 0.1f) ? 0.1f : (m > 5.0f ? 5.0f : m); }
     g_halfrate = xpm64_bot_halfrate.GetInt(); g_hr_gv = g_xpim ? g_xpim->GetGlobalVars() : NULL;
     g_ai_stagger = xpm64_ai_stagger.GetInt(); g_ai_gv = g_xpim ? g_xpim->GetGlobalVars() : NULL;

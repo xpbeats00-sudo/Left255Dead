@@ -132,6 +132,104 @@ ConVar g_cvMaxInfecteds;                                    // z_max_player_zomb
 int g_MaxMates;                                             // X vs X
 int g_SILimits;
 
+// ============================================================================
+// XPM64 Phase 3 Optimizations: Cached Team Counts
+// ============================================================================
+// These variables cache team counts to avoid O(MaxClients) scans in CountTeamMates.
+// Invalidated on player connect/disconnect/death/team change/spawn.
+int g_CachedTeamSurvivorsTotal;
+int g_CachedTeamSurvivorsBots;
+int g_CachedTeamSurvivorsHumans;
+int g_CachedTeamInfectedTotal;
+int g_CachedTeamInfectedBots;
+int g_CachedTeamInfectedHumans;
+bool g_bTeamCacheValid;
+
+int g_HumanList[256];
+int g_HumanCount;
+int g_HumanListTick = -1;
+
+// XPM64 Phase 4: survivor model counts for the ADTimer pass (see GetSurvivorModelsExcluding)
+bool g_ModelScanActive;
+bool g_ModelScanValid;
+int g_ModelTotals[8];
+int g_ModelIndexOf[256];
+
+/// Invalidate the cached team counts.
+void InvalidateTeamCache()
+{
+    g_HumanListTick = -1;
+    g_ModelScanValid = false;
+    g_bTeamCacheValid = false;
+}
+
+/// Rebuild cached team counts if invalid.
+void RebuildTeamCacheIfNeeded()
+{
+    if (g_bTeamCacheValid)
+        return;
+
+    g_CachedTeamSurvivorsTotal = 0;
+    g_CachedTeamSurvivorsBots = 0;
+    g_CachedTeamSurvivorsHumans = 0;
+    g_CachedTeamInfectedTotal = 0;
+    g_CachedTeamInfectedBots = 0;
+    g_CachedTeamInfectedHumans = 0;
+
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        if (!IsClientConnected(i))
+            continue;
+
+        int team = GetClientTeam(i);
+        if (team == 2) // TEAM_SURVIVORS
+        {
+            g_CachedTeamSurvivorsTotal++;
+            if (IsFakeClient(i))
+                g_CachedTeamSurvivorsBots++;
+            else
+                g_CachedTeamSurvivorsHumans++;
+        }
+        else if (team == 3) // TEAM_INFECTED
+        {
+            g_CachedTeamInfectedTotal++;
+            if (IsFakeClient(i))
+                g_CachedTeamInfectedBots++;
+            else
+                g_CachedTeamInfectedHumans++;
+        }
+    }
+
+    g_bTeamCacheValid = true;
+}
+
+/// Get cached team count.
+/// mtype: 0 = bots only, 1 = humans only, 2 = all (default)
+int GetCachedTeamCount(int onteam, int mtype = 2)
+{
+    RebuildTeamCacheIfNeeded();
+
+    if (onteam == 2) // Survivors
+    {
+        switch (mtype)
+        {
+            case 0: return g_CachedTeamSurvivorsBots;
+            case 1: return g_CachedTeamSurvivorsHumans;
+            default: return g_CachedTeamSurvivorsTotal;
+        }
+    }
+    else if (onteam == 3) // Infected
+    {
+        switch (mtype)
+        {
+            case 0: return g_CachedTeamInfectedBots;
+            case 1: return g_CachedTeamInfectedHumans;
+            default: return g_CachedTeamInfectedTotal;
+        }
+    }
+    return 0;
+}
+
 ConVar g_cvTankHealth;
 ConVar g_cvMaxSwitches;
 ConVar g_cvGameMode;
@@ -466,11 +564,16 @@ public Action L4D_OnGetScriptValueInt(const char[] key, int &retVal) {
 
 public void RoundFreezeEndHook(Handle event, const char[] name, bool dontBroadcast) {
     Echo(2, "RoundFreezeEndHook: %s", name);
+
+    InvalidateTeamCache();
+
     OnMapEnd();
 }
 
 public void PlayerActivateHook(Handle event, const char[] name, bool dontBroadcast) {
     Echo(2, "PlayerActivateHook: %s", name);
+
+    InvalidateTeamCache();
 
     int userid = GetEventInt(event, "userid");
     int client = GetClientOfUserId(userid);
@@ -492,6 +595,25 @@ void PlayerActivate(int client) {
     }
 }
 
+// XPM64 Phase 4: clients that can own a queue record (connected, in game, not a bot), rebuilt at most once
+// per game tick and whenever the team cache is invalidated. GetQRtmp() fails for everyone else, so scanning
+// only these gives the same answer as scanning all MaxClients slots.
+void RefreshHumanList() {
+    int tick = GetGameTickCount();
+    if (tick == g_HumanListTick) {
+        return;
+    }
+
+    g_HumanListTick = tick;
+    g_HumanCount = 0;
+
+    for (int i = 1; i <= MaxClients && g_HumanCount < sizeof(g_HumanList); i++) {
+        if (IsClientConnected(i) && IsClientInGame(i) && !IsFakeClient(i)) {
+            g_HumanList[g_HumanCount++] = i;
+        }
+    }
+}
+
 int GetRealClient(int client) {
     Echo(2, "GetRealClient: %d", client);
 
@@ -505,7 +627,12 @@ int GetRealClient(int client) {
             }
 
             else {
-                for (int i = 1; i <= MaxClients; i++) {
+                // XPM64 Phase 4: was a scan of all MaxClients slots for every bot (see RefreshHumanList)
+                RefreshHumanList();
+
+                for (int k = 0; k < g_HumanCount; k++) {
+                    int i = g_HumanList[k];
+
                     if (GetQRtmp(i) && g_tmpTarget == client) {
                         client = i;
                         break;
@@ -544,6 +671,8 @@ public Action LifeCheckTimer(Handle timer, int target) {
 public void OnAllSpawnHook(Handle event, const char[] name, bool dontBroadcast) {
     Echo(2, "OnAllSpawnHook: %s", name);
 
+    InvalidateTeamCache();
+
     int userid = GetEventInt(event, "userid");
     int client = GetClientOfUserId(userid);
 
@@ -559,6 +688,9 @@ public void OnAllSpawnHook(Handle event, const char[] name, bool dontBroadcast) 
 
 public void RoundStartHook(Handle event, const char[] name, bool dontBroadcast) {
     Echo(2, "RoundStartHook: %s", name);
+
+    InvalidateTeamCache();
+
     g_bVsToppedUpThisRound = false;
     StartAD();
 
@@ -601,7 +733,7 @@ bool StopAD() {
     return g_AD == null;
 }
 
-bool StartAD(float interval=0.5) {
+bool StartAD(float interval=1.0) {
     Echo(2, "StartAD");
 
     if (g_ADAssistant == null) {
@@ -657,6 +789,16 @@ public Action ADTimer(Handle timer) {
     static bool takeover;
     takeover = !g_IsVs || (g_IsVs && !g_ADFreeze);
 
+    // XPM64: add at most 4 survivors per ADTimer tick. Each new bot spawns several times and every
+    // replaced loadout keeps its edict until the end of the frame, so filling 64 survivors in one
+    // frame ran out of all 2048 edicts (ED_Alloc: no free edicts).
+    int addedThisTick = 0;
+    bool teamFull = true;
+
+    // XPM64 Phase 4: one survivor-model count for the whole pass (not while the team is still being filled)
+    g_ModelScanActive = !g_ADFreeze;
+    g_ModelScanValid = false;
+
     for (int i = 1; i <= MaxClients; i++) {
         if (g_ADFreeze) {
             g_ADInterval = 0;
@@ -670,17 +812,24 @@ public Action ADTimer(Handle timer) {
                     // cause of a "Script execution timed out" crash blaming
                     // this exact loop. Bail out instead of spinning forever.
                     while (CountTeamMates(2) < g_MinPlayers) {
+                        if (addedThisTick >= 4) {
+                            teamFull = false;   // continue on the next tick
+                            break;
+                        }
+
                         if (!AddSurvivor()) {
                             break;
                         }
+
+                        addedThisTick++;
                     }
 
-                    if (g_IsVs) {
+                    if (g_IsVs && teamFull) {
                         g_bVsToppedUpThisRound = true;
                     }
                 }
 
-                if (AllClientsLoadedIn() && StartAD(5.0)) {
+                if (teamFull && AllClientsLoadedIn() && StartAD(5.0)) {
                     RmBots(g_MinPlayers * -1, 2);
                     //SetConVarInt(g_cvMaxSurvivors, MaxClients);
                     g_AssistedSpawning = false;
@@ -720,6 +869,8 @@ public Action ADTimer(Handle timer) {
             }
         }
     }
+
+    g_ModelScanActive = false;
 
     static int lastSize;
 
@@ -1204,6 +1355,8 @@ void GoIdle(int client, int onteam=0) {
 public void CleanQDBHook(Handle event, const char[] name, bool dontBroadcast) {
     Echo(2, "CleanQDBHook: %s", name);
 
+    InvalidateTeamCache();
+
     int userid = GetEventInt(event, "userid");
     int client = GetClientOfUserId(userid);
     RemoveQDBKey(client);
@@ -1519,6 +1672,8 @@ void Unqueue(int client) {
 public Action OnSpawnHook(Handle event, const char[] name, bool dontBroadcast) {
     Echo(2, "OnSpawnHook: %s", name);
 
+    InvalidateTeamCache();
+
     int userid = GetEventInt(event, "userid");
     int target = GetClientOfUserId(userid);
 
@@ -1689,6 +1844,8 @@ public Action OnSpawnHookTimer(Handle timer, any target) {
 public void OnDeathHook(Handle event, const char[] name, bool dontBroadcast) {
     Echo(4, "OnDeathHook: %s", name);
 
+    InvalidateTeamCache();
+
     int userid = GetEventInt(event, "userid");
     int client = GetClientOfUserId(userid);
 
@@ -1738,6 +1895,8 @@ public void OnDeathHook(Handle event, const char[] name, bool dontBroadcast) {
 
 public void QTeamHook(Handle event, const char[] name, bool dontBroadcast) {
     Echo(2, "QTeamHook: %s", name);
+
+    InvalidateTeamCache();
 
     int userid = GetEventInt(event, "userid");
     int client = GetClientOfUserId(userid);
@@ -1957,6 +2116,7 @@ bool AddSurvivor() {
         KickClient(i);
     }
 
+    InvalidateTeamCache();
     return result;
 }
 
@@ -1980,6 +2140,7 @@ bool AddInfected(char model[32]="", int version=0) {
         }
 
         KickClient(i);
+        InvalidateTeamCache();
         return true;
     }
 
@@ -2190,27 +2351,8 @@ int CountTeamMates(int onteam, int mtype=2) {
     // mtype 0: counts only bots
     // mtype 1: counts only humans
     // mtype 2: counts all players on team
-
-    static int clients, bots, humans;
-    clients = bots = humans = 0;
-
-    for (int i = 1; i <= MaxClients; i++) {
-        if (IsClientValid(i, onteam)) {
-            clients++;
-
-            switch (IsFakeClient(GetRealClient(i))) {
-                case 1: bots++;
-                case 0: humans++;
-            }
-        }
-    }
-
-    switch (mtype) {
-        case 0: clients = bots;
-        case 1: clients = humans;
-    }
-
-    return clients;
+    // OPTIMIZED: Uses cached team counts (O(1) instead of O(MaxClients)).
+    return GetCachedTeamCount(onteam, mtype);
 }
 
 int GetClientManager(int target) {
@@ -2419,6 +2561,7 @@ public Action MkBotsTimer(Handle timer, Handle pack) {
 
     i = 0;
     g_MkBotsTimer = null;
+    InvalidateTeamCache();
     return Plugin_Stop;
 }
 
@@ -2484,6 +2627,8 @@ void RmBots(int asmany, int onteam) {
             }
         }
     }
+
+    InvalidateTeamCache();
 }
 
 // ================================================================== //
@@ -2512,7 +2657,7 @@ public void _AutoModel(int client) {
 
         static int set, survivors, character;
         set = GetSurvivorSet(client);
-        GetAllSurvivorModels(client);
+        GetSurvivorModelsExcluding(client);
 
         survivors = CountTeamMates(2);
         character = g_models[GetClientModelIndex(client)];
@@ -2525,6 +2670,7 @@ public void _AutoModel(int client) {
                 if (g_models[index] <= i) {
                     g_models[index]++;
                     AssignModel(client, g_SurvivorNames[index], g_IdentityFix);
+                    g_ModelScanValid = false;  // XPM64: a model changed, recount on the next call
                     i = 4;  // we want to fall through
                     break;
                 }
@@ -2551,6 +2697,56 @@ int GetSurvivorSet(int client) {
     }
 
     return g_survivorSet;
+}
+
+// XPM64 Phase 4: ADTimer calls _AutoModel for every living survivor every 5 s, and each call recounted every
+// survivor model (GetAllSurvivorModels), which itself asks GetRealClient for every survivor: cubic work,
+// ~370 ms in one frame at 126 survivors. While ADTimer walks the clients the count is done once, with each
+// client slot remembered, and "everyone except this client" is that total minus the client own slot. The
+// count is redone after any model assignment or team change. Outside ADTimer the original scan runs.
+void GetSurvivorModelsExcluding(int client) {
+    if (!g_ModelScanActive) {
+        GetAllSurvivorModels(client);
+        return;
+    }
+
+    if (!g_ModelScanValid) {
+        for (int m = 0; m < sizeof(g_ModelTotals); m++) {
+            g_ModelTotals[m] = 0;
+        }
+
+        for (int i = 1; i <= MaxClients && i < sizeof(g_ModelIndexOf); i++) {
+            int index = -1;
+
+            if (GetQRecord(i) && g_onteam == 2 && g_model[0] != EOS) {
+                index = GetModelIndexByName(g_model, 2);
+            }
+
+            else if (IsClientValid(i, 2, 0) && GetRealClient(i) == i) {
+                index = GetClientModelIndex(i);
+            }
+
+            g_ModelIndexOf[i] = index;
+
+            if (index >= 0 && index < sizeof(g_ModelTotals)) {
+                g_ModelTotals[index]++;
+            }
+        }
+
+        g_ModelScanValid = true;
+    }
+
+    for (int m = 0; m < sizeof(g_ModelTotals); m++) {
+        g_models[m] = g_ModelTotals[m];
+    }
+
+    if (client >= 1 && client < sizeof(g_ModelIndexOf)) {
+        int own = g_ModelIndexOf[client];
+
+        if (own >= 0 && own < sizeof(g_ModelTotals)) {
+            g_models[own]--;
+        }
+    }
 }
 
 void GetAllSurvivorModels(int client=-1) {
