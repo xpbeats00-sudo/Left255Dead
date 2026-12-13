@@ -61,6 +61,12 @@ public void OnPluginStart() {
     HookEvent("round_start", Ev_RoundStart, EventHookMode_PostNoCopy);
     HookEvent("round_end", Ev_RoundEnd, EventHookMode_PostNoCopy);
     HookEvent("survival_round_start", Ev_SurvivalStart, EventHookMode_PostNoCopy);
+    HookEvent("weapon_fire", Ev_DiagFire);
+    HookEvent("player_hurt", Ev_DiagHurt);
+    HookEvent("player_shoved", Ev_DiagShove);
+    HookEvent("infected_death", Ev_DiagCommon);
+    HookEvent("ability_use", Ev_DiagAbility);
+    CreateTimer(10.0, Timer_Diag, _, TIMER_REPEAT);
     g_cvSurvDelay = CreateConVar("xpm_autopilot_survival_delay", "25.0", "Survival: seconds after round start before the bots start the round (0 = never)");
     RegServerCmd("xpm_autopilot_status", Cmd_Status);
     CreateTimer(1.0, Timer_Tick, _, TIMER_REPEAT);
@@ -352,4 +358,54 @@ Action Cmd_Status(int args) {
     PrintToServer("[AUTOPILOT] route=%d lead=%.0f/%.0f alive=%d inEnd=%d stalled=%.0fs",
         g_route.Length, L4D2_GetFurthestSurvivorFlow(), L4D2Direct_GetMapMaxFlowDistance(), alive, inEnd, GetGameTime() - g_lastProgress);
     return Plugin_Handled;
+}
+
+// ---- Combat diagnostics (every 10 s): is the survivor team shooting, and at what? ----------------------
+int g_dFire, g_dHurtSI, g_dDmgSI, g_dHurtSurv, g_dShoveSI, g_dCommon, g_dAbility;
+bool IsSurvivorClient(int c) { return c >= 1 && c <= MaxClients && IsClientInGame(c) && GetClientTeam(c) == TEAM_SURVIVOR; }
+bool IsSIClient(int c) { return c >= 1 && c <= MaxClients && IsClientInGame(c) && GetClientTeam(c) == 3; }
+void Ev_DiagFire(Event e, const char[] n, bool b) { if (IsSurvivorClient(GetClientOfUserId(e.GetInt("userid")))) g_dFire++; }
+void Ev_DiagHurt(Event e, const char[] n, bool b) {
+    int v = GetClientOfUserId(e.GetInt("userid")), a = GetClientOfUserId(e.GetInt("attacker"));
+    if (IsSIClient(v) && IsSurvivorClient(a)) { g_dHurtSI++; g_dDmgSI += e.GetInt("dmg_health"); }
+    else if (IsSurvivorClient(v) && IsSIClient(a)) g_dHurtSurv++;
+}
+void Ev_DiagShove(Event e, const char[] n, bool b) { if (IsSIClient(GetClientOfUserId(e.GetInt("userid")))) g_dShoveSI++; }
+void Ev_DiagCommon(Event e, const char[] n, bool b) { g_dCommon++; }
+void Ev_DiagAbility(Event e, const char[] n, bool b) { g_dAbility++; }
+Action Timer_Diag(Handle t) {
+    int si = 0, siIdle = 0;
+    for (int c = 1; c <= MaxClients; c++) if (IsSIClient(c) && IsPlayerAlive(c)) { si++; if (g_siAnchorTime[c] > 0.0 && GetGameTime() - g_siAnchorTime[c] > 10.0) siIdle++; }
+    Dbg("DIAG 10s: survivor shots %d, hits on SI %d (%d dmg), SI hits on survivors %d, SI shoved %d, SI abilities %d, commons killed %d, SI alive %d (still >10 s: %d)",
+        g_dFire, g_dHurtSI, g_dDmgSI, g_dHurtSurv, g_dShoveSI, g_dAbility, g_dCommon, si, siIdle);
+    g_dFire = g_dHurtSI = g_dDmgSI = g_dHurtSurv = g_dShoveSI = g_dCommon = g_dAbility = 0;
+    // what survivors hold
+    StringMap held = new StringMap(); int noAmmo = 0, incap = 0, cmd = 0, surv = 0;
+    for (int c = 1; c <= MaxClients; c++) {
+        if (!IsSurvivorClient(c) || !IsPlayerAlive(c)) continue;
+        surv++; if (g_commanded[c]) cmd++;
+        if (GetEntProp(c, Prop_Send, "m_isIncapacitated")) incap++;
+        int w = GetEntPropEnt(c, Prop_Send, "m_hActiveWeapon"); char cls[48] = "none";
+        if (w > MaxClients && IsValidEntity(w)) { GetEntityClassname(w, cls, sizeof(cls)); if (GetEntProp(w, Prop_Send, "m_iClip1") <= 0) noAmmo++; }
+        int k = 0; held.GetValue(cls, k); held.SetValue(cls, k + 1);
+    }
+    StringMapSnapshot snap = held.Snapshot(); char line[256], key[48]; line[0] = 0;
+    for (int i = 0; i < snap.Length; i++) { snap.GetKey(i, key, sizeof(key)); int k; held.GetValue(key, k); Format(line, sizeof(line), "%s %s=%d", line, key, k); }
+    int frozen = 0; for (int c = 1; c <= MaxClients; c++) if (IsSurvivorClient(c) && IsPlayerAlive(c) && GetEntPropFloat(c, Prop_Send, "m_flLaggedMovementValue") < 0.01) frozen++;
+    ConVar sbStop = FindConVar("sb_stop");
+    Dbg("DIAG survivors %d: holding%s; empty clip %d, incapacitated %d, under MOVE command %d, movement-frozen %d, sb_stop %d", surv, line, noAmmo, incap, cmd, frozen, sbStop ? sbStop.IntValue : -1);
+    delete snap; delete held;
+    // are the survivors real SurvivorBots, and do they move or turn?
+    static float lastPos[MAXPLAYERS + 1][3], lastAng[MAXPLAYERS + 1][3];
+    int sbClass = 0, moved = 0, turned = 0;
+    for (int c = 1; c <= MaxClients; c++) {
+        if (!IsSurvivorClient(c) || !IsPlayerAlive(c)) continue;
+        char nc[32]; GetEntityNetClass(c, nc, sizeof(nc)); if (StrEqual(nc, "SurvivorBot")) sbClass++;
+        float p[3], a[3]; GetClientAbsOrigin(c, p); GetClientEyeAngles(c, a);
+        if (GetVectorDistance(p, lastPos[c]) > 32.0) moved++;
+        if (FloatAbs(a[1] - lastAng[c][1]) > 5.0 || FloatAbs(a[0] - lastAng[c][0]) > 5.0) turned++;
+        lastPos[c] = p; lastAng[c] = a;
+    }
+    Dbg("DIAG survivors: SurvivorBot class %d, moved >32u in 10 s %d, turned >5 deg %d", sbClass, moved, turned);
+    return Plugin_Continue;
 }

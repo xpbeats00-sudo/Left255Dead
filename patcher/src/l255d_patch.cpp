@@ -134,15 +134,19 @@ static bool __fastcall CheckStuck_hook(void *self, void *) {
 
 static IVEngineServer *g_xeng;
 static edict_t *g_xedicts;
-// CBasePlayer::CreateViewModel(int) (FUN_10244510), virtual in 12 player vtables. Bots never need
-// viewmodels; each player otherwise costs 2 predicted_viewmodel edicts (504 of 2048 at 252 bots).
+// CBasePlayer::CreateViewModel(int) (FUN_10244510), virtual in 12 player vtables. Each player costs 2
+// predicted_viewmodel edicts (504 of 2048 at 252 bots). Bots DO need viewmodel 0: without it weapon fire
+// silently does nothing (measured 2026-12-12: survivor bots fired 0 shots, SI never landed a claw hit; with
+// viewmodels 100+ shots per 10 s). 0 = no bot viewmodels (breaks firing, kept for tests), 1 = viewmodel 0 only
+// (default, 1 edict per bot), 2 = both.
 typedef void(__thiscall *CreateVM_t)(void *, int);
 static CreateVM_t g_createvm_org;
 static IPlayerInfoManager *g_vm_pim;
-static ConVar xpm64_bot_viewmodels("xpm64_bot_viewmodels", "0", 0, "Create viewmodels for bots (default off: saves 2 edicts per bot)");
+static ConVar xpm64_bot_viewmodels("xpm64_bot_viewmodels", "1", 0, "Bot viewmodels: 0 none (bots cannot fire), 1 viewmodel 0 only (default), 2 all");
 static int g_vmdbg;
 static void __fastcall CreateVM_hook(void *player, void *, int index) {
-    if (!xpm64_bot_viewmodels.GetInt() && g_vm_pim && player) {
+    int mode = xpm64_bot_viewmodels.GetInt();
+    if (mode < 2 && !(mode == 1 && index == 0) && g_vm_pim && player) {
         edict_t *e = *(edict_t **)((uint8_t *)player + 0x28);
         // bots have no net channel (IsFakeClient() is not set yet at Spawn time)
         int idx = (e && g_xedicts) ? (int)(e - g_xedicts) : -1;
@@ -165,7 +169,7 @@ static int hook_createvm(CreateInterfaceFn gameFactory) {
         DWORD old; VirtualProtect(slot, 4, PAGE_READWRITE, &old); *slot = (uintptr_t)&CreateVM_hook; VirtualProtect(slot, 4, old, &old); n++;
     }
     g_createvm_org = (CreateVM_t)target;
-    Msg("[XPM64] applied: server: no viewmodels for bots (%d/12 vtables)\n", n);
+    Msg("[XPM64] applied: server: bot viewmodels limited by xpm64_bot_viewmodels (%d/12 vtables)\n", n);
     return n ? 1 : 0;
 }
 
