@@ -1087,7 +1087,7 @@ static bool redirect_call5(uint8_t *site, const uint8_t *expect, void *target) {
 // server is already behind. The call site now goes through ded_sleep_hook: if the time since the previous pass
 // is 90 % of a tick or more (a full frame just ran and the next is due), it does not sleep; otherwise (the loop
 // is idling until the next tick) it sleeps as before. xpm64_ded_sleep_skip 0 = stock.
-static ConVar xpm64_ded_sleep_skip("xpm64_ded_sleep_skip", "0", 0, "Skip the dedicated loop's 1 ms sleep when the last frame overran the tick (0 = stock; no measurable gain)");
+static ConVar xpm64_ded_sleep_skip("xpm64_ded_sleep_skip", "1", 0, "Skip the dedicated loop's 1 ms sleep when the last loop pass already took a tick or more (1 = default; 0 = stock). The sleep can last up to 15 ms on Windows: 127 -> 141 ticks/s at 126 v 126, 144 tick; no difference at 60 tick");
 static uint8_t *g_ded_base;
 static void __cdecl ded_sleep_hook(void) {
     static LARGE_INTEGER last, fq; LARGE_INTEGER now;

@@ -107,6 +107,8 @@ Done so far:
 - A new line-of-sight pair is only ray-traced once it is asked about a second time (`xpm64_qc_defer 4`);
   half of all new pairs never were. Together with the item above: about +6.5 % at 144 tick, and 126 v 126 at
   60 tick went from 51 to 56.
+- The server's main loop no longer takes its 1 ms sleep after a frame that already took a whole tick
+  (`xpm64_ded_sleep_skip`; an idle server still sleeps): about +6 % at 144 tick, nothing at 60.
 
 What limits it: what is left is mostly work per second of game time rather than per tick - bot simulation
 (about 63 % of a frame) and the line-of-sight cache (15 %) - so a higher tick rate no longer dilutes it.
