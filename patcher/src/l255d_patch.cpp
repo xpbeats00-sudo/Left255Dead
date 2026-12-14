@@ -2234,10 +2234,10 @@ extern float g_vision_mult;
 extern int g_halfrate; extern CGlobalVars *g_hr_gv;
 extern int g_think_rate; extern CGlobalVars *g_think_gv;
 extern int g_ai_stagger; extern CGlobalVars *g_ai_gv;
-static ConVar xpm64_bot_sim_every("xpm64_bot_sim_every", "0", 0, "Bots run their AI and movement every Nth tick with an N times longer time step. 0 = automatic: about 48 bot updates a second, so 1 (every tick, stock) up to 72 tick and 3 at 144 tick. 1 = always every tick (stock), 2-8 = fixed. Humans are untouched");
+static ConVar xpm64_bot_sim_every("xpm64_bot_sim_every", "0", 0, "Bots run their AI and movement every Nth tick with an N times longer time step. 0 = automatic: every tick (stock) up to 72 tick; above that about 30 bot updates a second, the stock game's own rate (every 5th tick at 144). 1 = always every tick, 2-8 = fixed. Humans are untouched");
 static int bot_sim_every_value(CGlobalVars *gv) {
     int ev = xpm64_bot_sim_every.GetInt();
-    if (ev == 0) { float rate = (gv && gv->interval_per_tick > 0.0f) ? 1.0f / gv->interval_per_tick : 30.0f; ev = (int)(rate / 48.0f + 0.5f); if (ev < 1) ev = 1; }
+    if (ev == 0) { float rate = (gv && gv->interval_per_tick > 0.0f) ? 1.0f / gv->interval_per_tick : 30.0f; ev = rate > 72.5f ? (int)(rate / 30.0f + 0.5f) : 1; if (ev < 1) ev = 1; }
     return ev > 8 ? 8 : ev;
 }
 static ConVar xpm64_bot_halfrate("xpm64_bot_halfrate", "0", 0, "1 = bots run AI + movement every other tick with a double time step (about half the bot CPU cost)");

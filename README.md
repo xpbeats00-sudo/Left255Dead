@@ -35,7 +35,7 @@ This is a work in progress. Everything below is measured on a real server, not p
 | Stable real-bot load | **64 v 64 survival** (128 bots, all fighting), three 30-minute runs, no crashes |
 | 60 fps at 64 v 64 | **Done**: median **59.6-60.0 of 60** ticks per second over three 30-minute runs, ~150 special-infected kills a minute |
 | 255 players in one lobby | **Done**: **126 v 126** (252 bots) runs stable at a median of **50 of 60** ticks per second over 20 minutes |
-| 126 v 126 at 144 tick | In progress: median **123 of 144** ticks per second (64 v 64 holds 144) - see the [roadmap](#-roadmap) |
+| 126 v 126 at 144 tick | In progress: median **135 of 144** ticks per second (64 v 64 holds 144) - see the [roadmap](#-roadmap) |
 
 <img src="assets/svg/divider.svg" width="100%">
 
@@ -55,11 +55,11 @@ This is a work in progress. Everything below is measured on a real server, not p
 <table>
 <tr>
 <td><img src="assets/screenshots/dashboard.png" alt="Dashboard"></td>
-<td><img src="assets/screenshots/players-128.png" alt="128 players"></td>
+<td><img src="assets/screenshots/players-252.png" alt="252 players"></td>
 </tr>
 <tr>
-<td align="center"><sub>Live server overview</sub></td>
-<td align="center"><sub>Players page with 128 bots in</sub></td>
+<td align="center"><sub>Live server overview: 126 v 126 at 144 tick</sub></td>
+<td align="center"><sub>Players page with 126 survivors and 115 infected in</sub></td>
 </tr>
 <tr>
 <td><img src="assets/screenshots/server-console.png" alt="Server console"></td>

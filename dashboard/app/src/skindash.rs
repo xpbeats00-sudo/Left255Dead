@@ -348,6 +348,33 @@ impl DashboardApp {
 impl eframe::App for DashboardApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // `--screenshot <file.png> [--screenshot-after <seconds>]`: save one picture of the dashboard itself
+        // (rendered by the app, so nothing else on the desktop can be in it) and exit. Used for the README images.
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::OnceLock;
+            static SHOT: OnceLock<Option<(std::path::PathBuf, f32, std::time::Instant)>> = OnceLock::new();
+            static ASKED: AtomicBool = AtomicBool::new(false);
+            let shot = SHOT.get_or_init(|| {
+                let a: Vec<String> = std::env::args().collect();
+                a.iter().position(|x| x == "--screenshot").and_then(|i| a.get(i + 1)).map(|p| {
+                    let secs = a.iter().position(|x| x == "--screenshot-after").and_then(|i| a.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(20.0);
+                    (std::path::PathBuf::from(p), secs, std::time::Instant::now())
+                })
+            });
+            if let Some((path, secs, t0)) = shot {
+                if t0.elapsed().as_secs_f32() >= *secs && !ASKED.swap(true, Ordering::Relaxed) {
+                    let path = path.clone();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img: std::sync::Arc<egui::ColorImage>| {
+                        let [w, h] = img.size();
+                        let raw: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_array()).collect();
+                        let _ = image::save_buffer(&path, &raw, w as u32, h as u32, image::ExtendedColorType::Rgba8);
+                        std::process::exit(0);
+                    })));
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+        }
         let icon_dir = self.shared.settings.read().icon_dir.clone();
         self.assets.ensure_icons(&ctx, &icon_dir);   // sidebar icons from the VPK icon packs (loads once)
 

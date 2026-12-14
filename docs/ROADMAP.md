@@ -90,14 +90,14 @@ What is left open: 60 ticks per second is not reached at this size (the median i
 Raise the tick rate from 60 to 144 with 252 players in the lobby (`-xpm_tickrate 144`). Only Survival and
 Scavenge are targeted.
 
-Where it stands: 126 v 126 survival runs at a median of about 123 of 144 ticks per second over 10 minutes (80
+Where it stands: 126 v 126 survival runs at a median of about 135 of 144 ticks per second over 10 minutes (80
 before the changes below; whole games differ by about 6 % either way). 64 v 64 holds 144.
 
 Done so far:
 - Bots update less often than the tick rate (`xpm64_bot_sim_every`, automatic by default): at 144 tick bots
-  run their thinking and movement every 3rd tick, about 48 times a second, with a matching longer time step.
-  Humans still get every tick. At 72 tick and below nothing changes. Every 3rd tick took 80 to 110. Bots hit
-  a little less often this way (about 160-180 hits per 10 seconds against 170-220).
+  run their thinking and movement every 5th tick, about 29 times a second - the rate the stock 30-tick game
+  gives them - with a matching longer time step. Humans still get every tick. At 72 tick and below nothing
+  changes. Over a long comparison bots hit as often as at every 3rd tick (188 against 180 per 10 seconds).
 - The line-of-sight cache refresh follows the tick rate (`xpm64_qc_update_every`, automatic): about 36
   refreshes a second, so every 4th frame at 144 tick.
 - Survival Tank spawn: when a Tank is due but cannot spawn in a full lobby, the game searched ten spawn spots
@@ -110,7 +110,7 @@ Done so far:
 
 What limits it: what is left is mostly work per second of game time rather than per tick - bot simulation
 (about 63 % of a frame) and the line-of-sight cache (15 %) - so a higher tick rate no longer dilutes it.
-Not checked yet: how bots look to a human player at 48 updates a second.
+Not checked yet: how bots look to a human player at 29 updates a second on a 144-tick server.
 
 ## Phase 6 - Release ⬜
 Release builds of the patch plugin, the client patch and the dashboard, with the install guide brought up to
