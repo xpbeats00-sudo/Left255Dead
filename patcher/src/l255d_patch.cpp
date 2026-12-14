@@ -856,7 +856,7 @@ typedef void(__thiscall *QcIssue_t)(void *);
 typedef void *(__thiscall *QcKeyCopy_t)(void *, void *);
 static QcIssue_t g_qc_issue_org;
 static QcKeyCopy_t g_qc_keycopy_org;
-static ConVar xpm64_qc_defer("xpm64_qc_defer", "3", 0, "Line-of-sight cache misses are computed by the thread pool instead of the main thread: 0 off (stock), 1 expired+new (new = not visible until computed), 2 expired only, 3 expired+new (new = visible until computed; default, +12 % at 126 v 126)");
+static ConVar xpm64_qc_defer("xpm64_qc_defer", "4", 0, "Line-of-sight cache misses are computed by the thread pool instead of the main thread: 0 off (stock), 1 expired+new (new = not visible until computed), 2 expired only, 3 expired+new (new = visible until computed; +12 % at 126 v 126), 4 = like 3 but a new pair is only traced once it is asked about a second time (default, a further +9 %)");
 static unsigned g_qc_n_new, g_qc_n_stale, g_qc_n_sync, g_qc_n_first, g_qc_n_first_short, g_qc_n_rep_same, g_qc_n_rep_later;
 static const float QC_NEW_STAMP = -1.0e30f;
 static double g_qc_upd_ms; static unsigned g_qc_upd_calls; static double g_qc_upd_max_ms; static LONGLONG g_qc_sync_ticks; static unsigned g_qc_sync_last;
@@ -872,21 +872,52 @@ static void qc_note_caller(int which) {
         return;
     }
 }
+// Lazy first trace (xpm64_qc_defer 4). About 40 % of all cache traces refresh an entry that is never asked
+// about again (sv_querycache_stats "wasted spec": 24,000 of 60,000 traces a second at 126 v 126), most of them
+// brand-new pairs that some scan asked about exactly once. In mode 4 a new pair answers "visible" like mode 3
+// but is left untraced and unused, so the update pass drops it after its keep time without ever tracing it.
+// Only when the pair is asked about a second time is it marked for a trace on the next update pass. Byte +0x67
+// of the entry (padding after the three flags) is the "never traced" mark. The lookup's
+// "entry->used = true; return entry->result" (server+0x1af651) goes through qc_after_lookup for this.
+static unsigned g_qc_lazy_first, g_qc_lazy_second;
+static uint8_t __cdecl qc_after_lookup(uint8_t *e) {
+    if (e[0x67] == 1) {
+        CGlobalVars *gv = g_vm_pim ? g_vm_pim->GetGlobalVars() : NULL;
+        float st = *(float *)(e + 0x60);
+        if (gv && st < -0.5e30f) { *(float *)(e + 0x60) = gv->curtime; e[0x64] = 0; g_qc_lazy_first++; return e[0x66]; }   // first question: fresh, unused, untraced
+        if (gv) { *(float *)(e + 0x60) = gv->curtime - 1000.0f; e[0x67] = 0; g_qc_lazy_second++; }                          // asked again: trace on the next pass
+    }
+    e[0x64] = 1;
+    return e[0x66];
+}
+__declspec(naked) static void qc_after_lookup_stub(void) {
+    __asm {
+        push ecx
+        push edx
+        push eax
+        call qc_after_lookup
+        add esp, 4
+        pop edx
+        pop ecx
+        ret
+    }
+}
 static void *__fastcall qc_keycopy_hook(void *dstKey, void * /*edx*/, void *srcKey) {
     void *r = g_qc_keycopy_org(dstKey, srcKey);
     *(float *)((uint8_t *)dstKey - 8 + 0x60) = QC_NEW_STAMP;
+    ((uint8_t *)dstKey - 8)[0x67] = 0;
     return r;
 }
 static void __fastcall qc_issue_hook(void *entry, void * /*edx*/) {
     uint8_t *e = (uint8_t *)entry;
     int mode = xpm64_qc_defer.GetInt();
     bool isNew = *(float *)(e + 0x60) == QC_NEW_STAMP;   // mode 1 also treats the tick-stamped values (< -0.5e30) as new
-    if ((mode == 1 || mode == 3) && (isNew || *(float *)(e + 0x60) < -0.5e30f)) {   // 3 = new pairs answer "visible" until computed
+    if ((mode == 1 || mode == 3 || mode == 4) && (isNew || *(float *)(e + 0x60) < -0.5e30f)) {   // 3 = new pairs answer "visible" until computed
         // diagnostics: stamp encodes the tick of the first deferred lookup
         CGlobalVars *gv = g_vm_pim ? g_vm_pim->GetGlobalVars() : NULL;
         float tickStamp = -(2.0e30f + (float)((gv ? gv->tickcount : 0) & 0xFFF) * 1.0e26f);
         float cur = *(float *)(e + 0x60);
-        if (cur == QC_NEW_STAMP) { g_qc_n_first++; if ((g_qc_n_first & 63) == 0) qc_note_caller(0); if (*(float *)(e + 0x5C) < 0.5f) g_qc_n_first_short++; *(float *)(e + 0x60) = tickStamp; e[0x66] = (mode == 3) ? 1 : 0; }
+        if (cur == QC_NEW_STAMP) { g_qc_n_first++; if ((g_qc_n_first & 63) == 0) qc_note_caller(0); if (*(float *)(e + 0x5C) < 0.5f) g_qc_n_first_short++; *(float *)(e + 0x60) = tickStamp; e[0x66] = (mode >= 3) ? 1 : 0; e[0x67] = (mode == 4) ? 1 : 0; }
         else if (cur == tickStamp) { g_qc_n_rep_same++; if ((g_qc_n_rep_same & 63) == 0) qc_note_caller(1); }
         else g_qc_n_rep_later++;
         g_qc_n_new++; return;
@@ -899,6 +930,7 @@ static void __fastcall qc_issue_hook(void *entry, void * /*edx*/) {
 }
 CON_COMMAND(xpm64_qcstats, "Line-of-sight cache: traces deferred to the thread pool vs run on the main thread") {
     Msg("[XPM64] QCDEFER new=%u stale=%u main_thread=%u | first=%u (interval<0.5: %u) repeat_same_tick=%u repeat_later_tick=%u\n", g_qc_n_new, g_qc_n_stale, g_qc_n_sync, g_qc_n_first, g_qc_n_first_short, g_qc_n_rep_same, g_qc_n_rep_later);
+    Msg("[XPM64] QCLAZY new pairs left untraced=%u traced after a second question=%u\n", g_qc_lazy_first, g_qc_lazy_second); g_qc_lazy_first = g_qc_lazy_second = 0;
     Msg("[XPM64] QCUPDATE calls=%u avg_ms=%.2f max_ms=%.1f\n", g_qc_upd_calls, g_qc_upd_calls ? g_qc_upd_ms / g_qc_upd_calls : 0.0, g_qc_upd_max_ms);
     { LARGE_INTEGER fq; QueryPerformanceFrequency(&fq); double ms = (double)g_qc_sync_ticks * 1000.0 / (double)fq.QuadPart; unsigned n = g_qc_n_sync - g_qc_sync_last;
       Msg("[XPM64] QCMAIN traces=%u total_ms=%.1f per_frame_ms=%.2f avg_us=%.2f\n", n, ms, g_qc_upd_calls ? ms / g_qc_upd_calls : 0.0, n ? ms * 1000.0 / n : 0.0); g_qc_sync_ticks = 0; g_qc_sync_last = g_qc_n_sync; }
@@ -953,6 +985,7 @@ static int apply_querycache_defer(void) {
     *(int32_t *)(c1 + 1) = (int32_t)((uint8_t *)&qc_keycopy_hook - (c1 + 5));
     *(int32_t *)(c2 + 1) = (int32_t)((uint8_t *)&qc_issue_hook - (c2 + 5));
     VirtualProtect(c1, 0x30, old, &old);
+    { uint8_t *lk = base + 0x1af651; DWORD o2; if (VirtualProtect(lk, 6, PAGE_EXECUTE_READWRITE, &o2)) { lk[0] = 0xE8; *(int32_t *)(lk + 1) = (int32_t)((uint8_t *)&qc_after_lookup_stub - (lk + 5)); lk[5] = 0x90; VirtualProtect(lk, 6, o2, &o2); FlushInstructionCache(GetCurrentProcess(), lk, 6); } }
     FlushInstructionCache(GetCurrentProcess(), c1, 0x30);
     Msg("[XPM64] applied: server: line-of-sight cache misses run on the thread pool (xpm64_qc_defer)\n");
     return 1;
@@ -1150,6 +1183,7 @@ static TeamVisEntry g_tv[256];
 // (the same close-range exception the game's own zombie vision uses), the answer is "not visible" without
 // tracing. Anything else runs the game's full check. xpm64_teamvis_pvs 0 = stock.
 static ConVar xpm64_teamvis_pvs("xpm64_teamvis_pvs", "1", 0, "Team visibility checks answer 'not visible' from nav-mesh visibility when no survivor's area can see the target's area and none is within 200 units (0 = always trace, stock)");
+static unsigned g_td_added, g_td_merged;
 static unsigned g_tvp_reject, g_tvp_full, g_tl_skipped, g_vs_calls, g_vs_skipped, g_vs_cands, g_tsr_run, g_tsr_skip; static float g_tsr_next;
 static int xpm_maxclients(void);
 static bool teamvis_pvs_hidden(const void *target, int team, void *area) {
@@ -1480,6 +1514,7 @@ static void *__fastcall threatsort_hook(void *self, void *edx, void *me, void *s
 }
 CON_COMMAND(xpm64_tsstats, "Threat ranking: comparisons per bot update since the last call") {
     Msg("[XPM64] TEAMVIS answered from nav visibility=%u full checks=%u | tongue log lines dropped=%u\n", g_tvp_reject, g_tvp_full, g_tl_skipped); g_tvp_reject = g_tvp_full = 0;
+    Msg("[XPM64] THREATDEDUPE forced threats added=%u merged into existing=%u\n", g_td_added, g_td_merged); g_td_added = g_td_merged = 0;
     Msg("[XPM64] TANKSPAWN searches run=%u skipped=%u\n", g_tsr_run, g_tsr_skip); g_tsr_run = g_tsr_skip = 0;
     Msg("[XPM64] VICTIMSCAN calls=%u skipped by nav visibility=%u survivors offered per scan=%.1f\n", g_vs_calls, g_vs_skipped, g_vs_calls > g_vs_skipped ? (double)g_vs_cands / (g_vs_calls - g_vs_skipped) : 0.0); g_vs_calls = g_vs_skipped = g_vs_cands = 0;
     Msg("[XPM64] TSSTATS updates=%u comparisons=%u per_update=%.1f max_per_update=%u kept_order=%u moved=%u no_opinion=%u | fast=%u differences=%u updates_fast=%u updates_game_path=%u | diff: subject_changed=%u now_game_path=%u same_subject=%u (recompute agrees %u) | updates_for_captive=%u\n", g_tsu_updates, g_tsu_brk + g_tsu_shift + g_tsu_null, g_tsu_updates ? (double)(g_tsu_brk + g_tsu_shift + g_tsu_null) / g_tsu_updates : 0.0, g_tsu_max, g_tsu_brk, g_tsu_shift, g_tsu_null, g_tf_fast, g_tf_mismatch, g_tf_upd_fast, g_tf_upd_slow, g_tf_mm_subj, g_tf_mm_nowslow, g_tf_mm_same, g_tf_mm_redo_ok, g_tf_upd_cap);
@@ -1698,6 +1733,51 @@ static int apply_tank_spawn_retry(void) {
     Msg("[XPM64] applied: server: survival Tank spawn retried every xpm64_tank_spawn_retry_ms instead of every frame\n");
     return 1;
 }
+// Duplicate forced threats. SurvivorIntention::UpdateThreats ends with "for every survivor who is pinned by a
+// special infected: AddThreat( that infected )", and AddThreat appends a new RecognizedActor without looking
+// for an existing one. Each duplicate lives 5 s, so with a few teammates pinned a bot's list grows from ~130
+// actors to ~300 entries and everything that walks it (the sort, FindRecognized, the danger checks) gets
+// slower as a round goes on. The audible path a few lines earlier does it properly: FindRecognized(), then
+// UpdateAudible() on the existing entry, else add. The append at server+0x3a2b13 now goes through
+// threat_add_hook, which does the same: an entry for that actor already in the list is refreshed with
+// UpdateAudible() and nothing is appended. xpm64_threat_dedupe 0 = stock.
+static ConVar xpm64_threat_dedupe("xpm64_threat_dedupe", "1", 0, "Survivor bots refresh an existing threat entry for a teammate's attacker instead of appending a duplicate every update (0 = stock)");
+static int __fastcall threat_add_hook(void *vec, void *edx, int index, void *src) {
+    typedef int(__thiscall *Ins_t)(void *, int, void *);
+    Ins_t org = (Ins_t)(g_server_base + 0x3a1e80);
+    if (xpm64_threat_dedupe.GetBool()) {
+        uint32_t who = *(uint32_t *)src;
+        uint8_t *mem = *(uint8_t **)vec; int count = *(int *)((uint8_t *)vec + 0xC);
+        if (who != 0xFFFFFFFFu && mem && count > 0 && count < 100000) {
+            for (int i = 0; i < count; i++) {
+                uint8_t *e = mem + i * 0x2C;
+                if (*(uint32_t *)e == who) {
+                    ((void(__thiscall *)(void *))(g_server_base + 0x39fe30))(e);   // RecognizedActor::UpdateAudible
+                    g_td_merged++; return i;
+                }
+            }
+        }
+    }
+    g_td_added++;
+    return org(vec, index, src);
+}
+static int apply_threat_dedupe(void) {
+    static bool done; if (done) return 0; done = true;
+    auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
+    uint8_t *s = base + 0x3a2b13, *fn = base + 0x3a1e80;
+    // lea ecx,[ebp-150h]; call UpdateAudible; mov ecx,[esi+70h]; lea eax,[ebp-150h]; push eax; push ecx; lea ecx,[esi+64h]; call InsertBefore
+    static const uint8_t pre[14] = {0x8B, 0x4E, 0x70, 0x8D, 0x85, 0xB0, 0xFE, 0xFF, 0xFF, 0x50, 0x51, 0x8D, 0x4E, 0x64};
+    static const uint8_t stride[10] = {0xC7, 0x85, 0xEC, 0xFE, 0xFF, 0xFF, 0x2C, 0x00, 0x00, 0x00};   // element size 2Ch
+    DWORD o;
+    if (memcmp(base + 0x3a2b05, pre, 14) || s[0] != 0xE8 || *(int32_t *)(s + 1) != (int32_t)(fn - (s + 5)) || memcmp(base + 0x3a2b35, stride, 10)
+        || base[0x3a2b00] != 0xE8 || *(int32_t *)(base + 0x3a2b01) != (int32_t)((base + 0x39fe30) - (base + 0x3a2b05)) || !VirtualProtect(s, 5, PAGE_EXECUTE_READWRITE, &o)) {
+        Msg("[XPM64] BYTE MISMATCH, skipped: duplicate forced threats\n"); return 0;
+    }
+    *(int32_t *)(s + 1) = (int32_t)((uint8_t *)&threat_add_hook - (s + 5));
+    VirtualProtect(s, 5, o, &o); FlushInstructionCache(GetCurrentProcess(), s, 5);
+    Msg("[XPM64] applied: server: survivor bots no longer append duplicate threat entries (xpm64_threat_dedupe)\n");
+    return 1;
+}
 static int apply_p4_throttles(void) {
     static bool done; if (done) return 0;
     auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
@@ -1717,6 +1797,7 @@ static int apply_p4_throttles(void) {
     n += apply_tongue_log();
     n += apply_victim_scan();
     n += apply_tank_spawn_retry();
+    n += apply_threat_dedupe();
     done = true;
     return n;
 }

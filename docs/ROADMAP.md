@@ -90,8 +90,8 @@ What is left open: 60 ticks per second is not reached at this size (the median i
 Raise the tick rate from 60 to 144 with 252 players in the lobby (`-xpm_tickrate 144`). Only Survival and
 Scavenge are targeted.
 
-Where it stands: 126 v 126 survival runs at a median of 123 of 144 ticks per second over 10 minutes (80 before
-the changes below). 64 v 64 holds 144. The 60-tick results are unchanged.
+Where it stands: 126 v 126 survival runs at a median of about 123 of 144 ticks per second over 10 minutes (80
+before the changes below; whole games differ by about 6 % either way). 64 v 64 holds 144.
 
 Done so far:
 - Bots update less often than the tick rate (`xpm64_bot_sim_every`, automatic by default): at 144 tick bots
@@ -102,6 +102,11 @@ Done so far:
   refreshes a second, so every 4th frame at 144 tick.
 - Survival Tank spawn: when a Tank is due but cannot spawn in a full lobby, the game searched ten spawn spots
   with visibility traces on every tick. It now retries every half second (`xpm64_tank_spawn_retry_ms`).
+- Bots no longer pile up duplicate threat entries: a bot used to add a new entry for every attacker pinning
+  a teammate on every update; it now refreshes the one it has (`xpm64_threat_dedupe`).
+- A new line-of-sight pair is only ray-traced once it is asked about a second time (`xpm64_qc_defer 4`);
+  half of all new pairs never were. Together with the item above: about +6.5 % at 144 tick, and 126 v 126 at
+  60 tick went from 51 to 56.
 
 What limits it: what is left is mostly work per second of game time rather than per tick - bot simulation
 (about 63 % of a frame) and the line-of-sight cache (15 %) - so a higher tick rate no longer dilutes it.
