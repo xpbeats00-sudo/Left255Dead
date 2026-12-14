@@ -86,12 +86,26 @@ than the engine's default 3), CPU affinity, a nearest-first victim scan for spec
 What is left open: 60 ticks per second is not reached at this size (the median is 50). A mild sag remains late in a round (about 46 in the last five minutes of a 20-minute game). One
 21-second freeze was seen once in round two and has not been reproduced; its cause is unknown.
 
-## Phase 5 - 126 v 126 at 144 tick ⬜ next
-Raise the tick rate from 60 to 144 with 252 players in the lobby. The tick-rate unlock already accepts up to
-200 (`-xpm_tickrate`). Starting point: at 60 tick the server reaches a median of 50 ticks per second at
-126 v 126, so 144 needs each frame to cost about a third of what it does now. What is left of a frame today:
-player simulation for 252 bots (about 42 %), bot thinking (19 %), the line-of-sight cache (7 %) and SourceMod
-plugins (6 %), all on one thread. Only Survival and Scavenge are targeted.
+## Phase 5 - 126 v 126 at 144 tick 🟡 in progress
+Raise the tick rate from 60 to 144 with 252 players in the lobby (`-xpm_tickrate 144`). Only Survival and
+Scavenge are targeted.
+
+Where it stands: 126 v 126 survival runs at a median of 123 of 144 ticks per second over 10 minutes (80 before
+the changes below). 64 v 64 holds 144. The 60-tick results are unchanged.
+
+Done so far:
+- Bots update less often than the tick rate (`xpm64_bot_sim_every`, automatic by default): at 144 tick bots
+  run their thinking and movement every 3rd tick, about 48 times a second, with a matching longer time step.
+  Humans still get every tick. At 72 tick and below nothing changes. Every 3rd tick took 80 to 110. Bots hit
+  a little less often this way (about 160-180 hits per 10 seconds against 170-220).
+- The line-of-sight cache refresh follows the tick rate (`xpm64_qc_update_every`, automatic): about 36
+  refreshes a second, so every 4th frame at 144 tick.
+- Survival Tank spawn: when a Tank is due but cannot spawn in a full lobby, the game searched ten spawn spots
+  with visibility traces on every tick. It now retries every half second (`xpm64_tank_spawn_retry_ms`).
+
+What limits it: what is left is mostly work per second of game time rather than per tick - bot simulation
+(about 63 % of a frame) and the line-of-sight cache (15 %) - so a higher tick rate no longer dilutes it.
+Not checked yet: how bots look to a human player at 48 updates a second.
 
 ## Phase 6 - Release ⬜
 Release builds of the patch plugin, the client patch and the dashboard, with the install guide brought up to

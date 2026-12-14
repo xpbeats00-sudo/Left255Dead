@@ -87,9 +87,9 @@
   <g transform="translate(0,460)">
     <circle cx="90" cy="8" r="9" class="now"/>
     <circle cx="90" cy="8" r="9" class="now pulse"/>
-    <text class="phase now blink" x="122" y="2">PHASE 5 · NEXT</text>
+    <text class="phase now blink" x="122" y="2">PHASE 5 · IN PROGRESS</text>
     <text class="name" x="122" y="26">126 v 126 at 144 tick</text>
-    <text class="desc" x="440" y="26">Raise the tick rate from 60 to 144 at 252 players</text>
+    <text class="desc" x="440" y="26">Median 123 of 144 ticks per second so far at 252 players</text>
   </g>
   <g transform="translate(0,524)">
     <circle cx="90" cy="8" r="8" fill="none" stroke="#6f6f78" stroke-width="2"/>

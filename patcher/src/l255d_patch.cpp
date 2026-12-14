@@ -586,7 +586,7 @@ static int g_ai_tick_offset = 0;   // increments each frame to spread bot indice
 // Players and bots are never rate-limited (they always Think every tick).
 int g_think_rate;                  // set from cvar every frame (1 = disabled)
 CGlobalVars *g_think_gv;           // gpGlobals, set every frame
-static bool g_doubleStep;
+static bool g_doubleStep; static int g_stepMul = 2;
 typedef void(__fastcall *PhysSimFn)(void *self, void *edx);
 typedef void(__fastcall *ProcMoveFn)(void *self, void *edx, void *player, void *mv);
 static PhysSimFn g_physOrigSurv, g_physOrigZomb;
@@ -596,7 +596,7 @@ static const int TICKBASE_OFS = 8280;   // CBasePlayer::m_nTickBase (sm_dump_net
 static void __fastcall ProcMove_hook(void *self, void *edx, void *player, void *mv) {
     if (g_doubleStep && g_hr_gv) {
         float ft = g_hr_gv->frametime;
-        g_hr_gv->frametime = ft * 2.0f;
+        g_hr_gv->frametime = ft * (float)g_stepMul;
         g_procMoveOrig(self, edx, player, mv);
         g_hr_gv->frametime = ft;
         return;
@@ -605,9 +605,10 @@ static void __fastcall ProcMove_hook(void *self, void *edx, void *player, void *
 }
 static inline void halfrate_call(PhysSimFn orig, void *self) {
     if (!g_halfrate || !g_hr_gv) { orig(self, 0); return; }
-    if (((g_hr_gv->tickcount + (int)((uintptr_t)self >> 7)) & 1) == 0) return;   // this bot's off tick
-    *(int *)((uint8_t *)self + TICKBASE_OFS) += 1;                                // the tick it skipped
-    g_doubleStep = true;
+    int every = g_halfrate < 2 ? 2 : (g_halfrate > 8 ? 8 : g_halfrate);                  // g_halfrate: 1 = every 2nd tick (old meaning), N >= 2 = every Nth
+    if (((unsigned)(g_hr_gv->tickcount + (int)((uintptr_t)self >> 7)) % (unsigned)every) != 0) return;   // this bot's off tick
+    *(int *)((uint8_t *)self + TICKBASE_OFS) += every - 1;                        // the ticks it skipped
+    g_stepMul = every; g_doubleStep = true;
     orig(self, 0);
     g_doubleStep = false;
 }
@@ -911,8 +912,13 @@ static int g_gsv_hit, g_gsv_miss, g_tv_hit, g_tv_miss, g_fv_hit, g_fv_miss, g_ts
 static void uas_pump(void);
 static float g_qc_keep;
 static float qc_keep_value(void);
-static ConVar xpm64_qc_update_every("xpm64_qc_update_every", "2", 0, "Run the line-of-sight cache refresh every Nth frame (1 = every frame, stock; 2 = default, +8 % at 126 v 126 with the same bot hit rate)");
-static int qc_update_every(void) { int n = xpm64_qc_update_every.GetInt(); return n < 1 ? 1 : (n > 8 ? 8 : n); }
+static inline CGlobalVars *server_globals(void);
+static ConVar xpm64_qc_update_every("xpm64_qc_update_every", "0", 0, "Run the line-of-sight cache refresh every Nth frame. 0 = automatic: about 36 refreshes a second, so 2 at 60 tick and 4 at 144 tick. 1 = every frame (stock), 2-8 = fixed");
+static int qc_update_every(void) {
+    int n = xpm64_qc_update_every.GetInt();
+    if (n == 0) { CGlobalVars *gv = server_globals(); float rate = (gv && gv->interval_per_tick > 0.0f) ? 1.0f / gv->interval_per_tick : 30.0f; n = (int)(rate / 36.0f + 0.5f); if (n < 2) n = 2; }
+    return n < 1 ? 1 : (n > 8 ? 8 : n);
+}
 CON_COMMAND(xpm64_qcdist, "Line-of-sight cache: entries per update work item (8 equal ranges of the chain table)") {
     if (!g_qc_heads || g_qc_chains < 8) { Msg("[XPM64] QCDIST stock chain table\n"); return; }
     int cnt[8] = {0}, used = 0, longest = 0;
@@ -1144,7 +1150,7 @@ static TeamVisEntry g_tv[256];
 // (the same close-range exception the game's own zombie vision uses), the answer is "not visible" without
 // tracing. Anything else runs the game's full check. xpm64_teamvis_pvs 0 = stock.
 static ConVar xpm64_teamvis_pvs("xpm64_teamvis_pvs", "1", 0, "Team visibility checks answer 'not visible' from nav-mesh visibility when no survivor's area can see the target's area and none is within 200 units (0 = always trace, stock)");
-static unsigned g_tvp_reject, g_tvp_full, g_tl_skipped, g_vs_calls, g_vs_skipped, g_vs_cands;
+static unsigned g_tvp_reject, g_tvp_full, g_tl_skipped, g_vs_calls, g_vs_skipped, g_vs_cands, g_tsr_run, g_tsr_skip; static float g_tsr_next;
 static int xpm_maxclients(void);
 static bool teamvis_pvs_hidden(const void *target, int team, void *area) {
     uint8_t *b = g_server_base;
@@ -1474,6 +1480,7 @@ static void *__fastcall threatsort_hook(void *self, void *edx, void *me, void *s
 }
 CON_COMMAND(xpm64_tsstats, "Threat ranking: comparisons per bot update since the last call") {
     Msg("[XPM64] TEAMVIS answered from nav visibility=%u full checks=%u | tongue log lines dropped=%u\n", g_tvp_reject, g_tvp_full, g_tl_skipped); g_tvp_reject = g_tvp_full = 0;
+    Msg("[XPM64] TANKSPAWN searches run=%u skipped=%u\n", g_tsr_run, g_tsr_skip); g_tsr_run = g_tsr_skip = 0;
     Msg("[XPM64] VICTIMSCAN calls=%u skipped by nav visibility=%u survivors offered per scan=%.1f\n", g_vs_calls, g_vs_skipped, g_vs_calls > g_vs_skipped ? (double)g_vs_cands / (g_vs_calls - g_vs_skipped) : 0.0); g_vs_calls = g_vs_skipped = g_vs_cands = 0;
     Msg("[XPM64] TSSTATS updates=%u comparisons=%u per_update=%.1f max_per_update=%u kept_order=%u moved=%u no_opinion=%u | fast=%u differences=%u updates_fast=%u updates_game_path=%u | diff: subject_changed=%u now_game_path=%u same_subject=%u (recompute agrees %u) | updates_for_captive=%u\n", g_tsu_updates, g_tsu_brk + g_tsu_shift + g_tsu_null, g_tsu_updates ? (double)(g_tsu_brk + g_tsu_shift + g_tsu_null) / g_tsu_updates : 0.0, g_tsu_max, g_tsu_brk, g_tsu_shift, g_tsu_null, g_tf_fast, g_tf_mismatch, g_tf_upd_fast, g_tf_upd_slow, g_tf_mm_subj, g_tf_mm_nowslow, g_tf_mm_same, g_tf_mm_redo_ok, g_tf_upd_cap);
     g_tf_mm_subj = g_tf_mm_nowslow = g_tf_mm_same = g_tf_mm_redo_ok = g_tf_upd_cap = 0;
@@ -1658,6 +1665,39 @@ static int apply_victim_scan(void) {
     Msg("[XPM64] applied: server: Special Infected victim scan visits the nearest survivor first (xpm64_victim_scan)\n");
     return 1;
 }
+// Survival Tank spawn retry. CDirectorSurvivalMode::UpdateSurvival: once the Tank stage timer has elapsed it
+// calls ZombieManager::GetRandomPZSpawnPosition( TANK, 10 tries ) and SpawnTank every frame until a Tank
+// actually spawns. When it cannot (no free player slot in a full lobby), that is ten random spawn spots per
+// tick, each checked for visibility against every survivor: ~15 % of the frame at 126 v 126, and it grows with
+// the tick rate. The call at server+0x28f1aa now runs at most once per xpm64_tank_spawn_retry_ms of game time
+// (default 500; 0 = every frame, stock); in between it reports "no position", which is what a failed search
+// returns, so the game simply tries again on a later frame.
+static ConVar xpm64_tank_spawn_retry_ms("xpm64_tank_spawn_retry_ms", "500", 0, "Survival: how often a due Tank spawn is retried while it cannot spawn, in ms of game time (0 = every frame, stock)");
+static bool __fastcall tank_spawnpos_hook(void *self, void *edx, int zclass, int tries, void *ignore, void *outPos) {
+    typedef bool(__thiscall *Fn_t)(void *, int, int, void *, void *);
+    CGlobalVars *gv = server_globals(); float ms = xpm64_tank_spawn_retry_ms.GetFloat();
+    if (gv && ms > 0.0f) {
+        float now = gv->curtime;
+        if (now < g_tsr_next && g_tsr_next - now < 30.0f) { g_tsr_skip++; return false; }
+        g_tsr_next = now + ms * 0.001f;
+    }
+    g_tsr_run++;
+    return ((Fn_t)(g_server_base + 0x35ebf0))(self, zclass, tries, ignore, outPos);
+}
+static int apply_tank_spawn_retry(void) {
+    static bool done; if (done) return 0; done = true;
+    auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
+    uint8_t *s = base + 0x28f1aa, *fn = base + 0x35ebf0;
+    static const uint8_t r10[3] = {0xC2, 0x10, 0x00};
+    DWORD o;
+    if (s[0] != 0xE8 || *(int32_t *)(s + 1) != (int32_t)(fn - (s + 5)) || fn[0] != 0x55 || memcmp(base + 0x35ec0b, r10, 3) || !VirtualProtect(s, 5, PAGE_EXECUTE_READWRITE, &o)) {
+        Msg("[XPM64] BYTE MISMATCH, skipped: survival Tank spawn retry interval\n"); return 0;
+    }
+    *(int32_t *)(s + 1) = (int32_t)((uint8_t *)&tank_spawnpos_hook - (s + 5));
+    VirtualProtect(s, 5, o, &o); FlushInstructionCache(GetCurrentProcess(), s, 5);
+    Msg("[XPM64] applied: server: survival Tank spawn retried every xpm64_tank_spawn_retry_ms instead of every frame\n");
+    return 1;
+}
 static int apply_p4_throttles(void) {
     static bool done; if (done) return 0;
     auto base = (uint8_t *)GetModuleHandleA("server.dll"); if (!base) return 0;
@@ -1676,6 +1716,7 @@ static int apply_p4_throttles(void) {
     } else Msg("[XPM64] BYTE MISMATCH, skipped: Charger target scan throttle\n");
     n += apply_tongue_log();
     n += apply_victim_scan();
+    n += apply_tank_spawn_retry();
     done = true;
     return n;
 }
@@ -2112,6 +2153,12 @@ extern float g_vision_mult;
 extern int g_halfrate; extern CGlobalVars *g_hr_gv;
 extern int g_think_rate; extern CGlobalVars *g_think_gv;
 extern int g_ai_stagger; extern CGlobalVars *g_ai_gv;
+static ConVar xpm64_bot_sim_every("xpm64_bot_sim_every", "0", 0, "Bots run their AI and movement every Nth tick with an N times longer time step. 0 = automatic: about 48 bot updates a second, so 1 (every tick, stock) up to 72 tick and 3 at 144 tick. 1 = always every tick (stock), 2-8 = fixed. Humans are untouched");
+static int bot_sim_every_value(CGlobalVars *gv) {
+    int ev = xpm64_bot_sim_every.GetInt();
+    if (ev == 0) { float rate = (gv && gv->interval_per_tick > 0.0f) ? 1.0f / gv->interval_per_tick : 30.0f; ev = (int)(rate / 48.0f + 0.5f); if (ev < 1) ev = 1; }
+    return ev > 8 ? 8 : ev;
+}
 static ConVar xpm64_bot_halfrate("xpm64_bot_halfrate", "0", 0, "1 = bots run AI + movement every other tick with a double time step (about half the bot CPU cost)");
 static ConVar xpm64_vision_scan_mult("xpm64_vision_scan_mult", "0.5", 0, "Bot vision rescan interval as a multiple of reaction time (0.5 = stock, higher = fewer line-of-sight scans)");
 static ConVar xpm64_think_rate("xpm64_think_rate", "1", 0, "Entity Think rate limiter: run non-player Think every N ticks (1=every tick, 2=every other, etc.). Players/bots unaffected.");
@@ -2120,7 +2167,7 @@ static ConVar xpm64_ai_stagger("xpm64_ai_stagger", "1", 0, "Stagger NextBot AI u
 void xpm64_game_frame(void) {
     prof_note_main();
     { float m = xpm64_vision_scan_mult.GetFloat(); g_vision_mult = (m < 0.1f) ? 0.1f : (m > 5.0f ? 5.0f : m); }
-    g_halfrate = xpm64_bot_halfrate.GetInt(); g_hr_gv = g_xpim ? g_xpim->GetGlobalVars() : NULL;
+    g_hr_gv = g_xpim ? g_xpim->GetGlobalVars() : NULL; { int ev = bot_sim_every_value(g_hr_gv); g_halfrate = ev >= 2 ? ev : xpm64_bot_halfrate.GetInt(); } g_hr_gv = g_xpim ? g_xpim->GetGlobalVars() : NULL;
     g_ai_stagger = xpm64_ai_stagger.GetInt(); g_ai_gv = g_xpim ? g_xpim->GetGlobalVars() : NULL;
     if (g_ai_stagger > 1 && g_ai_gv) g_ai_tick_offset = (g_ai_tick_offset + 1) % g_ai_stagger;
     g_think_gv = g_xpim ? g_xpim->GetGlobalVars() : NULL;
