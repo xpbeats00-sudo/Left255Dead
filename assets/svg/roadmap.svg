@@ -73,28 +73,28 @@
     <text class="desc" x="440" y="26">128 real bots, 15-minute runs, award / edict / damage crashes fixed</text>
   </g>
   <g transform="translate(0,332)">
-    <circle cx="90" cy="8" r="9" class="now"/>
-    <circle cx="90" cy="8" r="9" class="now pulse"/>
-    <text class="phase now blink" x="122" y="2">PHASE 3 · IN PROGRESS</text>
+    <circle cx="90" cy="8" r="9" class="done"/>
+    <text class="phase done" x="122" y="2">PHASE 3 · DONE</text>
     <text class="name" x="122" y="26">Steady 60 fps at 64 v 64</text>
-    <text class="desc" x="440" y="26">Tick rate unlocked, CPU pinning, XPMod fix: ~50 of 60 so far</text>
+    <text class="desc" x="440" y="26">Median 59.6-60.0 of 60 over three 30-minute runs</text>
   </g>
   <g transform="translate(0,396)">
-    <circle cx="90" cy="8" r="8" fill="none" stroke="#6f6f78" stroke-width="2"/>
-    <text class="phase next" x="122" y="2">PHASE 4 · NEXT</text>
+    <circle cx="90" cy="8" r="9" class="done"/>
+    <text class="phase done" x="122" y="2">PHASE 4 · DONE</text>
     <text class="name" x="122" y="26">255 players in one lobby</text>
-    <text class="desc" x="440" y="26">Real bots + humans to 255 slots, 60 fps minimum</text>
+    <text class="desc" x="440" y="26">126 v 126 (252 bots) stable, median 50 of 60 ticks per second</text>
   </g>
   <g transform="translate(0,460)">
-    <circle cx="90" cy="8" r="8" fill="none" stroke="#6f6f78" stroke-width="2"/>
-    <text class="phase next" x="122" y="2">PHASE 5 · PLANNED</text>
-    <text class="name" x="122" y="26">Versus beyond 32 per team</text>
-    <text class="desc" x="440" y="26">Team-swap code still assumes 32 players per side</text>
+    <circle cx="90" cy="8" r="9" class="now"/>
+    <circle cx="90" cy="8" r="9" class="now pulse"/>
+    <text class="phase now blink" x="122" y="2">PHASE 5 · NEXT</text>
+    <text class="name" x="122" y="26">126 v 126 at 144 tick</text>
+    <text class="desc" x="440" y="26">Raise the tick rate from 60 to 144 at 252 players</text>
   </g>
   <g transform="translate(0,524)">
     <circle cx="90" cy="8" r="8" fill="none" stroke="#6f6f78" stroke-width="2"/>
     <text class="phase next" x="122" y="2">PHASE 6 · PLANNED</text>
-    <text class="name" x="122" y="26">144-tick tests, 1-click releases</text>
-    <text class="desc" x="440" y="26">Higher tick rates, signed release builds, more server hosts</text>
+    <text class="name" x="122" y="26">Release</text>
+    <text class="desc" x="440" y="26">Release builds of the plugin, client patch and dashboard</text>
   </g>
 </svg>

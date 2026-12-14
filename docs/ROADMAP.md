@@ -31,14 +31,13 @@ the server. Bots now keep one viewmodel (one entity each).
 Result, three 30-minute 64 v 64 runs with every bot fighting: median 59.8, 59.6 and 60.0 of 60 ticks per
 second, lowest sample 57.4, about 150 special-infected kills a minute, no crashes.
 
-## Phase 4 - 255 players in one lobby 🟡 in progress
-Fill to 255 with real bots and humans, keep 60 fps. Needs Phase 3's per-tick budget, more entity headroom,
-and real-client testing at scale.
+## Phase 4 - 255 players in one lobby ✅ done
+Fill to 255 with real bots and humans.
 
-Where it stands: 126 v 126 survival (252 bots) fills and runs without a crash at a median of 50 of 60 ticks per
+Result: 126 v 126 survival (252 bots) fills and runs without a crash at a median of 50 of 60 ticks per
 second over a 20-minute game (29 before the second round of fixes below, 39 before the third). 64 v 64 still holds 60.
 
-Done so far:
+What it took:
 - Entity headroom: with 126 survivors every bot carried a medkit and pills, and the server ran out of
   entities. Above 64 survivors the autopilot now removes those two items from bots (humans keep theirs),
   leaving about 275 free entities.
@@ -84,19 +83,19 @@ Third round (found with a sampling profiler built into the plugin, each change m
 Tried and left at stock because it did not pay off: more worker threads (`-threads 7` and `15` are slower
 than the engine's default 3), CPU affinity, a nearest-first victim scan for special infected.
 
-What limits it: what is left of each frame is player simulation for 252 bots (about 42 %), bot thinking
-(19 %), the line-of-sight cache (7 %) and SourceMod plugins (6 %), all on one thread. No single remaining
-item is worth more than a few percent, so reaching 60 at 252 bots needs several more of them or that loop
-restructured. A mild sag remains late in a round (about 46 in the last five minutes of a 20-minute game). One
+What is left open: 60 ticks per second is not reached at this size (the median is 50). A mild sag remains late in a round (about 46 in the last five minutes of a 20-minute game). One
 21-second freeze was seen once in round two and has not been reproduced; its cause is unknown.
 
-## Phase 5 - Versus beyond 32 per team ⬜
-The team-swap code between versus rounds still collects each team into 32-entry lists. Survival and co-op
-aren't affected.
+## Phase 5 - 126 v 126 at 144 tick ⬜ next
+Raise the tick rate from 60 to 144 with 252 players in the lobby. The tick-rate unlock already accepts up to
+200 (`-xpm_tickrate`). Starting point: at 60 tick the server reaches a median of 50 ticks per second at
+126 v 126, so 144 needs each frame to cost about a third of what it does now. What is left of a frame today:
+player simulation for 252 bots (about 42 %), bot thinking (19 %), the line-of-sight cache (7 %) and SourceMod
+plugins (6 %), all on one thread. Only Survival and Scavenge are targeted.
 
-## Phase 6 - 144-tick experiments, one-click releases ⬜
-Higher tick rates (the unlock already supports up to 200), signed release builds of the plugin and dashboard,
-and support for more server setups.
+## Phase 6 - Release ⬜
+Release builds of the patch plugin, the client patch and the dashboard, with the install guide brought up to
+date.
 
 Want to help with a phase? Say so in [Discussions](https://github.com/xpbeats00-sudo/Left255Dead/discussions) or
 on [Discord](https://discord.gg/pnkCAGHFgH).

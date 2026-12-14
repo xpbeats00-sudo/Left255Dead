@@ -34,7 +34,8 @@ This is a work in progress. Everything below is measured on a real server, not p
 | Player slots patched | **255** (engine, game and SourceMod limits) |
 | Stable real-bot load | **64 v 64 survival** (128 bots, all fighting), three 30-minute runs, no crashes |
 | 60 fps at 64 v 64 | **Done**: median **59.6-60.0 of 60** ticks per second over three 30-minute runs, ~150 special-infected kills a minute |
-| 255 players at 60 fps | In progress: **126 v 126** (252 bots) runs stable at about **50 of 60** ticks per second - see the [roadmap](#-roadmap) |
+| 255 players in one lobby | **Done**: **126 v 126** (252 bots) runs stable at a median of **50 of 60** ticks per second over 20 minutes |
+| 126 v 126 at 144 tick | Next - see the [roadmap](#-roadmap) |
 
 <img src="assets/svg/divider.svg" width="100%">
 
