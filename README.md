@@ -80,7 +80,7 @@ to die (`god 1`), so every bot fights for the whole run:
 
 ## ⬇ Download
 
-**[Download the latest release](https://github.com/xpbeats00-sudo/Left255Dead/releases/latest)** - no build tools needed.
+**[Download the newest release](https://github.com/xpbeats00-sudo/Left255Dead/releases)** - no build tools needed.
 
 | File | For |
 |---|---|
@@ -96,7 +96,7 @@ Windows 10/11, about 15 GB free. No build tools needed with the release zip.
 
 ### Run your own server
 
-1. Download and unzip the [latest release](https://github.com/xpbeats00-sudo/Left255Dead/releases/latest).
+1. Download and unzip the newest zip from the [releases page](https://github.com/xpbeats00-sudo/Left255Dead/releases).
 2. Double-click `installer\Install-Left255Dead.bat` and give it a folder. If there is no server there, it
    downloads Valve's free dedicated server with SteamCMD, then installs and patches everything.
 3. Open `dashboard\XPM-Dashboard.exe`, set **Settings → Server folder**, press **Start Server**.
