@@ -33,16 +33,17 @@ bool SwitchPlayerToSurvivors(int iClient, int iTarget)
         // Look for a survivor bot then take them over
         for (int i=1; i <= MaxClients; i++)
         {
-            if (RunClientChecks(i) && 
+            if (RunClientChecks(i) &&
                 IsFakeClient(i) &&
                 GetClientTeam(i) == TEAM_SURVIVORS)
             {
                 // Found a valid Survivor bot, force survivor bot to spectator
-                SDKCall(g_hSDK_SetHumanSpec, i, iTarget); 
-                
+                SDKCall(g_hSDK_SetHumanSpec, i, iTarget);
+
                 // Force player to take over survivor bot's place
                 SDKCall(g_hSDK_TakeOverBot, iTarget, true);
                 g_iClientTeam[iTarget] = TEAM_SURVIVORS;
+                InvalidatePlayerCache();
                 PrintToChatAll("\x03%N \x05moved to the \x04survivors", iTarget);
                 return true;
             }
@@ -68,13 +69,14 @@ bool SwitchPlayerToInfected(int iClient, int iTarget)
         PrintToChat(iClient, "\x03[XPMod] \x05%N is already on the \x04Infected Team\x05.", iTarget);
         return false;
     }
-    if (g_iGameMode == GAMEMODE_VERSUS || 
+    if (g_iGameMode == GAMEMODE_VERSUS ||
         g_iGameMode == GAMEMODE_VERSUS_SURVIVAL)
     {
         if(!IsTeamFull(TEAM_INFECTED))
         {
             ChangeClientTeam(iTarget, TEAM_INFECTED);
             g_iClientTeam[iTarget] = TEAM_INFECTED;
+            InvalidatePlayerCache();
             PrintToChatAll("\x03%N \x05moved to the \x04infected", iTarget);
             return true;
         }
@@ -96,7 +98,7 @@ bool SwitchPlayerToSpectators(int iClient, int iTarget)
     if (RunClientChecks(iClient) == false ||
         IsFakeClient(iClient) == true)
         return false;
-    
+
     if(g_iClientTeam[iTarget] == TEAM_SPECTATORS)
     {
         g_bClientSpectating[iTarget] = true;
@@ -107,6 +109,7 @@ bool SwitchPlayerToSpectators(int iClient, int iTarget)
     ChangeClientTeam(iTarget, TEAM_SPECTATORS);
     g_iClientTeam[iTarget] = TEAM_SPECTATORS;
     g_bClientSpectating[iTarget] = true;
+    InvalidatePlayerCache();
     PrintToChatAll("\x03%N \x05moved to the \x04spectators", iTarget);
 
     return true;

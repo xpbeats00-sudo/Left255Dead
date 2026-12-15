@@ -21,6 +21,8 @@ void HandleClientConnect(int iClient)
 	if (RunClientChecks(iClient) == false)
 		return;
 
+	InvalidatePlayerCache();
+
 	SDKUnhook(iClient, SDKHook_OnTakeDamage, OnTakeDamage);
 	SDKHook(iClient, SDKHook_OnTakeDamage, OnTakeDamage);
 	g_fAbilityImpactDamageImmunityEndTime[iClient] = -1.0;
@@ -126,6 +128,8 @@ void HandleClientDisconnect(int iClient)
 {
 	if(iClient	< 1)
 		return;
+
+	InvalidatePlayerCache();
 
 	bool bWasDownedSurvivor = g_iClientTeam[iClient] == TEAM_SURVIVORS &&
 		(g_bIsClientDown[iClient] == true || clienthanging[iClient] == true);

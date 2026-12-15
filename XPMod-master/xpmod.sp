@@ -96,7 +96,7 @@ public void OnPluginStart()
 	CreateTimer(3.0, TimerShowBotInfectedSI, 0, TIMER_REPEAT);
 	CreateTimer(BOT_STUCK_CHECK_INTERVAL, TimerCheckStuckBotSurvivors, 0, TIMER_REPEAT);
 	CreateTimer(1.0, TimerRepeatStoreAllPlayersHealth, 0, TIMER_REPEAT);
-	CreateTimer(0.1, TimerIDD, 0, TIMER_REPEAT);
+	CreateTimer(0.5, TimerIDD, 0, TIMER_REPEAT);
 	CreateTimer(90.0, PrintUnsetClassesMessage, 0, TIMER_REPEAT);
 	CreateTimer(60.0, PrintXPModCreateAndConfirmMessageToAll, 0, TIMER_REPEAT);
 	CreateTimer(300.0, PrintXPModAdvertisementMessageToAll, 0, TIMER_REPEAT);

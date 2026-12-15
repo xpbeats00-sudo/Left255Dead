@@ -654,12 +654,14 @@ Action Event_PlayerChangeTeam(Handle hEvent, const char[] strName, bool bDontBro
 Action Event_PlayerSpawn(Handle hEvent, const char[] strName, bool bDontBroadcast)
 {
 	int iClient = GetClientOfUserId(GetEventInt(hEvent, "userid"));
-	
+
 	if(IsClientInGame(iClient) == false)
 		return Plugin_Continue;
 	if(IsValidEntity(iClient) ==  false)
 		return Plugin_Continue;
-	
+
+	InvalidatePlayerCache();
+
 	g_iClientTeam[iClient] = GetClientTeam(iClient);
 
 	if(g_iClientTeam[iClient] == TEAM_INFECTED)

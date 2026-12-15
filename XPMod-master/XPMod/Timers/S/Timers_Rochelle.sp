@@ -130,14 +130,12 @@ Action TimerIDD(Handle timer, int data)
 {
 	if (IsServerProcessing()==false)
 		return Plugin_Continue;
-	for (int iClient = 1;iClient<= MaxClients; iClient++)
+	RebuildPlayerCacheIfNeeded();
+	for (int idx = 0; idx < g_iGatherClientCount; idx++)
 	{
-		if(IsClientInGame(iClient)==true)
-		{
-			if(g_iGatherLevel[iClient] > 0)
-				if(g_bClientIDDToggle[iClient] == true)
-					DetectionHud(iClient);
-		}
+		int iClient = g_iGatherClients[idx];
+		if (g_bClientIDDToggle[iClient] == true)
+			DetectionHud(iClient);
 	}
 	return Plugin_Continue;
 }

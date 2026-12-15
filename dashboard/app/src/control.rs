@@ -181,3 +181,20 @@ pub fn run_installer(s: &Settings) -> Result<std::path::PathBuf> {
         .with_context(|| format!("start {}", bat.display()))?;
     Ok(bat)
 }
+
+/// Finds client\Join-Left255Dead.bat next to (or above) the dashboard exe and runs it in a console window.
+/// It starts the player's own game with -insecure, loads the client patch and connects to this server's port.
+pub fn join_game(s: &Settings) -> Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?;
+    let bat = exe.ancestors().map(|d| d.join("client").join("Join-Left255Dead.bat")).find(|p| p.exists())
+        .context("client\\Join-Left255Dead.bat not found next to the dashboard (run the dashboard from the Left 255 Dead folder)")?;
+    std::process::Command::new("cmd.exe")
+        .arg("/c")
+        .arg(&bat)
+        .arg("-Port")
+        .arg(s.port.to_string())
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+        .with_context(|| format!("start {}", bat.display()))?;
+    Ok(bat)
+}

@@ -12,6 +12,7 @@
 #include "XPMod/GlobalVariables/Talent_Levels.sp"
 #include "XPMod/GlobalVariables/Timers.sp"
 #include "XPMod/GlobalVariables/XP_Levels_Confirm.sp"
+#include "XPMod/GlobalVariables/PlayerCache.sp"
 //Remove Testing before release                       /////////////////////////////////////////////////////////////////////////
 #include "XPMod/Misc/Testing.sp"
 // Misc

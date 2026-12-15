@@ -671,7 +671,10 @@ impl DashboardApp {
     }
 
     fn page_settings(&mut self, ui: &mut egui::Ui) {
-        page_title(ui, ph::GEAR, "Settings", &format!("Saved to {}", config::app_dir().join("settings.json").display()));
+        // never show the Windows account name: the profile folder is written as %USERPROFILE%
+        let mut saved = config::settings_path().display().to_string();
+        if let Ok(home) = std::env::var("USERPROFILE") { if !home.is_empty() { saved = saved.replace(&home, "%USERPROFILE%"); } }
+        page_title(ui, ph::GEAR, "Settings", &format!("Saved to {saved}"));
         panel(ui, ph::HARD_DRIVES, "Server", |ui| {
             let s = &mut self.settings_edit;
             egui::Grid::new("settings").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
@@ -705,6 +708,15 @@ impl DashboardApp {
                 self.settings_msg = match control::run_installer(&self.settings_edit) {
                     Ok(p) => format!("Installer started: {}", p.display()),
                     Err(e) => format!("Installer: {e:#}"),
+                };
+            }
+            if ui.button(format!("{} Join with my game", ph::GAME_CONTROLLER))
+                .on_hover_text("Starts your Left 4 Dead 2 with -insecure (VAC off), loads the client patch for more than 32 slots and connects to this server")
+                .clicked()
+            {
+                self.settings_msg = match control::join_game(&self.settings_edit) {
+                    Ok(p) => format!("Join script started: {}", p.display()),
+                    Err(e) => format!("Join: {e:#}"),
                 };
             }
             ui.label(RichText::new(&self.settings_msg).color(sk::GREEN));

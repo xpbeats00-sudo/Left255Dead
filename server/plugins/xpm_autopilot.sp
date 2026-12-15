@@ -154,15 +154,22 @@ Action Timer_StuckSI(Handle t) {
     return Plugin_Continue;
 }
 
-public void OnMapStart() { g_route.Clear(); g_haveEnd = false; g_roundLive = false; g_survStarted = false; g_mapStart = GetGameTime(); CreateTimer(5.0, Timer_SurvivalWatch, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE); }
+public void OnMapStart() { g_route.Clear(); g_haveEnd = false; g_roundLive = false; g_survStarted = false; g_mapStart = GetEngineTime(); g_lastSurvTry = 0.0; CreateTimer(5.0, Timer_SurvivalWatch, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE); }
 
 
 // Survival watchdog, independent of round_start/round_end ordering: once the map has run for
 // xpm_autopilot_survival_delay seconds with a living survivor, start the round; retry every 10 s.
 Action Timer_SurvivalWatch(Handle t) {
     if (!g_cvEnable.BoolValue || g_cvSurvDelay.FloatValue <= 0.0 || !IsSurvival()) return Plugin_Continue;
-    if (g_survStarted) return Plugin_Continue;
-    float now = GetGameTime();
+    float now = GetEngineTime();   // real time: game time starts again from zero on a map change
+    // The round events are not always delivered after a restart (seen: third round of a map never started, the
+    // server sat idle with 64 survivors and no infected). So also go by what is in the game: a started round
+    // always has special infected alive. None for a whole delay period means the round is not running.
+    static float lastInfected;
+    bool infected = false;
+    for (int c = 1; c <= MaxClients; c++) if (IsClientInGame(c) && GetClientTeam(c) == 3 && IsPlayerAlive(c)) { infected = true; break; }
+    if (infected || lastInfected > now) lastInfected = now;
+    if (g_survStarted && now - lastInfected < g_cvSurvDelay.FloatValue) return Plugin_Continue;
     if (now - g_mapStart < g_cvSurvDelay.FloatValue || now - g_lastSurvTry < 10.0) return Plugin_Continue;
     g_lastSurvTry = now; g_survival = true;
     StartSurvivalRound();

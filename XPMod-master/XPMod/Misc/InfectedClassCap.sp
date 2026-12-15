@@ -28,28 +28,28 @@
 // Counts how many currently-alive Infected players (human or bot) are playing the given
 // class. Ghosts don't count - they haven't landed as anything yet. Pass -1 for
 // iExcludeClient to not exclude anyone.
+// OPTIMIZED: Uses cached class counts (O(1) instead of O(MaxClients)).
 int CountLiveInfectedOfClass(int iInfectedClass, int iExcludeClient = -1)
 {
-	int iCount = 0;
-	for (int i = 1; i <= MaxClients; i++)
-	{
-		if (i == iExcludeClient ||
-			RunClientChecks(i) == false ||
-			g_iClientTeam[i] != TEAM_INFECTED ||
-			IsPlayerAlive(i) == false ||
-			g_bIsGhost[i] == true)
-			continue;
+    // Use cached count
+    int iCount = GetLiveInfectedClassCount(iInfectedClass);
 
-		if (g_iInfectedCharacter[i] == iInfectedClass)
-			iCount++;
-	}
+    // If excluding a specific client, check if they match and are alive
+    if (iExcludeClient != -1 && RunClientChecks(iExcludeClient) &&
+        g_iClientTeam[iExcludeClient] == TEAM_INFECTED &&
+        IsPlayerAlive(iExcludeClient) && !g_bIsGhost[iExcludeClient] &&
+        g_iInfectedCharacter[iExcludeClient] == iInfectedClass)
+    {
+        iCount--;
+    }
 
-	return iCount;
+    return iCount;
 }
 
 // Picks a class currently under the live cap, preferring whichever is least populated so
 // repeated rerolls/redirects spread out across classes rather than piling into whichever
 // happens to be checked first. Returns -1 if every class is already at (or over) the cap.
+// OPTIMIZED: Uses cached class counts.
 int PickInfectedClassUnderCap(int iExcludeClient = -1)
 {
 	static const int CLASSES[] = { SMOKER, BOOMER, HUNTER, SPITTER, JOCKEY, CHARGER };
@@ -77,7 +77,7 @@ public Action L4D_OnSpawnSpecial(int &zombieClass, const float vecPos[3], const 
 	if (zombieClass < SMOKER || zombieClass > CHARGER)
 		return Plugin_Continue;
 
-	if (CountLiveInfectedOfClass(zombieClass) < INFECTED_CLASS_LIVE_CAP)
+	if (GetLiveInfectedClassCount(zombieClass) < INFECTED_CLASS_LIVE_CAP)
 		return Plugin_Continue;
 
 	int iReplacementClass = PickInfectedClassUnderCap();

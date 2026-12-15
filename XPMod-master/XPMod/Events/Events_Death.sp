@@ -3,6 +3,7 @@ Action Event_PlayerDeath(Handle hEvent, char[] Event_name, bool dontBroadcast)
 	int iVictim = GetClientOfUserId(GetEventInt(hEvent, "userid"));
 	int iAttacker = GetClientOfUserId(GetEventInt(hEvent, "attacker"));
 
+	InvalidatePlayerCache();
 
 	// Handle giving out XP for kill rewards
 	EventsDeath_GiveXP(hEvent, iAttacker, iVictim);

@@ -11,11 +11,12 @@
   plugins with MAXPLAYERS 256, writes configs and a launcher.
 
   Usage:  Install-Left255Dead.bat                 (double-click, asks for the folder)
-          Install-Left255Dead.ps1 -ServerDir D:\L4D2Server [-Slots 132] [-Yes]
+          Install-Left255Dead.ps1 -ServerDir D:\L4D2Server [-Slots 132] [-BotsPerTeam 64] [-Yes]
 #>
 param(
     [string]$ServerDir = '',
     [int]$Slots = 132,
+    [int]$BotsPerTeam = 64,      # survivor bots; written to cfg\sourcemod\abm.cfg only when that file does not exist yet
     [switch]$Yes,                 # don't ask questions, accept defaults
     [switch]$SkipDownloads        # only install from what's already present (offline re-patch)
 )
@@ -134,6 +135,7 @@ $plugins = [ordered]@{
     'xpmod'         = "$Repo\XPMod-master\xpmod.sp"
     'xpm_dashboard' = "$Repo\dashboard\plugin\xpm_dashboard.sp"
     'xpm_autopilot' = "$Repo\server\plugins\xpm_autopilot.sp"
+    'l255d_entityguard' = "$Repo\server\plugins\l255d_entityguard.sp"
 }
 $out = Join-Path $game 'addons\sourcemod\plugins'
 foreach ($p in $plugins.Keys) {
@@ -154,6 +156,20 @@ if (-not (Test-Path $serverCfg) -or -not (Select-String $serverCfg -Pattern 'rco
     Ok "server.cfg written (RCON password generated - the XPM Dashboard reads it from here)"
 } else { Ok 'server.cfg already has an RCON password' }
 Copy-Item "$Repo\server\cfg\sourcemod\left255dead.cfg" (Join-Path $cfg 'sourcemod\left255dead.cfg') -Force
+# Let players use their own Workshop add-ons and custom content in every mode (the stock file blocks them in
+# versus and scavenge). The original is kept as addonconfig.cfg.orig.
+$addonCfg = Join-Path $cfg 'addonconfig.cfg'
+if ((Test-Path $addonCfg) -and -not (Test-Path "$addonCfg.orig")) { Copy-Item $addonCfg "$addonCfg.orig" }
+Set-Content $addonCfg "`"RestrictAddons`"`r`n{`r`n`t`"default`"`t`"0`"`r`n`t`"versus`"`t`"0`"`r`n`t`"scavenge`"`t`"0`"`r`n`t`"mutation15`"`t`"0`"`r`n}" -Encoding ascii
+if (-not (Select-String $serverCfg -Pattern '^\s*sv_consistency' -Quiet)) { Add-Content $serverCfg "`r`nsv_consistency 0`r`n" }
+Ok 'custom content allowed (addonconfig.cfg, sv_consistency 0)'
+# Bot team size. AnyBotManager reads cfg\sourcemod\abm.cfg after every other config, so it has to be set there.
+# An existing abm.cfg is left alone.
+$abmCfg = Join-Path $cfg 'sourcemod\abm.cfg'
+if (-not (Test-Path $abmCfg)) {
+    Set-Content $abmCfg "// Left 255 Dead: survivor bots kept on the team, and the largest team size`r`nabm_minplayers `"$BotsPerTeam`"`r`nabm_teamlimit `"$([Math]::Max(128, $BotsPerTeam))`"" -Encoding ascii
+    Ok "abm.cfg written ($BotsPerTeam survivor bots; special infected follow survival_max_specials in left255dead.cfg)"
+} else { Ok 'abm.cfg already exists, team size left as it is' }
 $smCfg = Join-Path $cfg 'sourcemod\sourcemod.cfg'
 if ((Test-Path $smCfg) -and -not (Select-String $smCfg -Pattern 'left255dead.cfg' -Quiet)) { Add-Content $smCfg "`r`nexec sourcemod/left255dead.cfg`r`n" }
 $launcher = Join-Path $ServerDir 'start_left255dead.bat'
@@ -171,4 +187,4 @@ Say "    Server folder : $ServerDir" White
 Say "    Start it      : $launcher   (or open the XPM Dashboard and press Start Server)" White
 Say "    Dashboard     : dashboard\XPM-Dashboard.exe  -> Settings -> Server folder = $ServerDir, launcher = start_left255dead.bat" White
 Say ''
-Say '    The game client also needs the client patch for more than 32 players - see docs/CLIENT.md.' DarkGray
+Say '    To join with your own game: double-click client\Join-Left255Dead.bat (more than 32 slots needs the client patch, see docs/CLIENT.md).' White

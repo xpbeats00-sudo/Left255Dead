@@ -43,3 +43,11 @@ Thumbs.db
 
 # local research notes (reference private files)
 docs/engine-research/
+
+# --- build outputs ---
+client/*.dll
+client/*.obj
+client/*.exp
+client/*.lib
+dist/
+*.pre_*

@@ -25,7 +25,11 @@
 
 ## ⚠ Status - honest numbers
 
-This is a work in progress. Everything below is measured on a real server, not promised:
+**This is a demo release.** It runs, it is playable in survival, and it has bugs: see
+[known issues](docs/KNOWN_ISSUES.md). It is public now so more people can run it, break it and send fixes.
+
+Everything below is measured on a real server, not promised. The tick figures were taken with survivors unable
+to die (`god 1`), so every bot fights for the whole run:
 
 <img src="assets/svg/stats.svg" alt="Measured progress" width="100%">
 
@@ -48,7 +52,8 @@ This is a work in progress. Everything below is measured on a real server, not p
 | **XPM Dashboard** (`dashboard/`) | A native Windows control panel: start/stop the server with a hidden console, live console with commands, players and bots, live tick rate, map manager with map art, diagnostics, telemetry CSV. Never shows your IP address. |
 | **XPMod** (`XPMod-master/`) | The RPG survivor/infected talent mod the server runs, by Chris Pringle & Ezekiel Keener, with performance fixes for big bot counts. |
 | **Bots & autopilot** | AnyBotManager (bot teams of any size, filled safely at scale) and the autopilot plugin that lets all-bot teams start events, survive and reach the saferoom on their own. |
-| **Client patch** (`client/`) | Lets your game client join servers with more than 32 slots. **Only for `-insecure` / LAN play** - see [docs/CLIENT.md](docs/CLIENT.md). |
+| **Client patch** (`client/`) | Lets your game client join servers with more than 32 slots, with a one-click join script. **Only for `-insecure` / LAN play** - see [docs/CLIENT.md](docs/CLIENT.md). |
+| **Entity guard** (`server/plugins/`) | Keeps the server alive when a big fight uses up the engine's 2048 entity slots. |
 
 ## 🖥 XPM Dashboard
 
@@ -79,7 +84,7 @@ This is a work in progress. Everything below is measured on a real server, not p
 
 | File | For |
 |---|---|
-| `Left255Dead-vX.Y.Z-windows.zip` | Everything: installer, prebuilt patch plugin, XPM Dashboard, plugins and docs. Unzip, then double-click `installer\\Install-Left255Dead.bat`. |
+| `Left255Dead-vX.Y.Z-windows.zip` | Everything: installer, prebuilt patch plugin, XPM Dashboard, client patch with join script, plugins and docs. Unzip, then double-click `installer\\Install-Left255Dead.bat`. |
 | `left255dead-plugin-vX.Y.Z.zip` | Just the patch plugin, for servers that already run Metamod, SourceMod and L4DToolZ. Unzip into `left4dead2\\` |
 | `XPM-Dashboard-vX.Y.Z.exe` | The dashboard on its own. |
 
@@ -87,29 +92,44 @@ This is a work in progress. Everything below is measured on a real server, not p
 
 ## 🚀 Quick start
 
-**Building from source** needs Windows 10/11, about 15 GB free, Git,
-[Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (C++ workload) and
-[Rust](https://rustup.rs).
+Windows 10/11, about 15 GB free. No build tools needed with the release zip.
+
+### Run your own server
+
+1. Download and unzip the [latest release](https://github.com/xpbeats00-sudo/Left255Dead/releases/latest).
+2. Double-click `installer\Install-Left255Dead.bat` and give it a folder. If there is no server there, it
+   downloads Valve's free dedicated server with SteamCMD, then installs and patches everything.
+3. Open `dashboard\XPM-Dashboard.exe`, set **Settings → Server folder**, press **Start Server**.
+
+The default is 64 v 64 survival on `c2m1_highway` at 60 ticks. Full walkthrough and troubleshooting:
+[docs/INSTALL.md](docs/INSTALL.md).
+
+### Join it
+
+Double-click `client\Join-Left255Dead.bat`, or press **Join with my game** in the dashboard. It starts your
+own game with VAC off (`-insecure`), loads the client patch and connects. Read [docs/CLIENT.md](docs/CLIENT.md)
+first. Your own Workshop add-ons work.
+
+### Help out
+
+| | |
+|---|---|
+| Run a test and post your numbers | [docs/TESTING.md](docs/TESTING.md) |
+| See what is broken | [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) |
+| Send a fix | [CONTRIBUTING.md](CONTRIBUTING.md) |
+
+### Build from source
+
+Needs Git, [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
+(C++ workload) and [Rust](https://rustup.rs).
 
 ```powershell
 git clone https://github.com/xpbeats00-sudo/Left255Dead
 cd Left255Dead
 .\installer\Install-Left255Dead.bat
-```
-
-The installer asks for a server folder. If there's no server there, it downloads Valve's dedicated server with
-SteamCMD (anonymous login, free). It then builds and installs the patch plugin and writes
-`start_left255dead.bat`. Full walkthrough: [docs/INSTALL.md](docs/INSTALL.md).
-
-**Dashboard:**
-
-```powershell
 cd dashboard\app
 cargo build --release
-.\target\release\xpm-dashboard.exe
 ```
-
-Open **Settings**, point it at your server folder (or press **Install / patch server**), then **Start Server**.
 
 <img src="assets/svg/divider.svg" width="100%">
 
